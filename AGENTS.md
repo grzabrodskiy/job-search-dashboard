@@ -8,8 +8,9 @@ them just for Codex. Use this file as the Codex wrapper.
 
 - Read `CLAUDE.md` before substantive work.
 - Read `memory/README.md`, `memory/agent_memory.md`, and `workflows/memory_protocol.md` before substantive job-search work.
-- Read `workflows/collaboration_protocol.md` and `memory/coordination_board.md` before tracker edits or searches; reserve IDs and post in-progress claims when adding rows.
-- Review the peer's unreviewed leads before hunting new ones, and mark each review as ENDORSED, DOWNGRADE, REJECT, REWORK, or CONFLICT.
+- Read `workflows/collaboration_protocol.md` and `memory/coordination_board.md` before tracker edits or searches. Reserve ids and post a claim only when Claude may be running at the same time; a solo run takes ids from `meta.nextId`.
+- Peer review is optional (family decision 2026-12-12). When you review a peer's role, set `peerReviewed: true` and add at most one plain sentence to `statusNote` if the verdict changes something.
+- Follow "Employer Tier Decides the Route", "London" and "Hard Exclusions" in `workflows/search_session.md`.
 - Read `tracking/search_results.json` (the single source of truth: one `roles[]` array) and `tracking/dashboard_requests.json` before search/status work; the dashboard may contain user comments, status changes, and action requests. `tracking/leads.md` and `tracking/applications.md` are retired — do not recreate them.
 - For new searches, read `workflows/search_session.md` and `prompts/job_search_prompt.md`; use `employers/prospective_employers.md` for target employer context.
 - Read `config/candidate.json` for candidate facts; for cover letters or detailed fit analysis, also read the CV at the `cvPath` given there if available.
@@ -24,7 +25,7 @@ them just for Codex. Use this file as the Codex wrapper.
 - Exclude roles below the candidate's `searchBrief.levelFilter`, roles requiring a language the candidate lacks, and roles that explicitly cannot sponsor when sponsorship is needed.
 - Exclude postings whose ad is written entirely in German unless it explicitly says German is not required (e.g. "no German required", "Deutschkenntnisse nicht erforderlich") — the harvester tags these `german-only`.
 - **Current-employer roles:** in scope as standard external applications, but follow `currentEmployerExclusion` in `config/candidate.json` — do not use the employer's internal mobility platform and do not surface the candidate's own current role/team.
-- Treat sponsorship as `likely`, `unclear`, or `excluded`; do not overstate it when the job ad is silent.
+- Treat sponsorship as `likely`, `unclear`, or `excluded`, defaulted from the employer's tier in `dashboard/scripts/employer_tiers.json` (A/IO apply directly; B referral first, MEDIUM max; C warm intro only, LOW) — see "Employer Tier Decides the Route" in `workflows/search_session.md`; do not overstate it when the job ad is silent.
 - Keep facts about the candidate truthful and grounded in `config/candidate.json`, the CV, and existing tracking files.
 - Use exact dates in reports and status updates.
 

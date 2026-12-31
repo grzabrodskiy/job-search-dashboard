@@ -13,7 +13,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const seeds = [
   ["config/candidate.example.json", "config/candidate.json"],
   ["tracking/search_results.example.json", "tracking/search_results.json"],
-  ["tracking/dashboard_requests.example.json", "tracking/dashboard_requests.json"]
+  ["tracking/dashboard_requests.example.json", "tracking/dashboard_requests.json"],
+  ["tracking/contacts.example.json", "tracking/contacts.json"],
+  ["tracking/automation.example.json", "tracking/automation.json"]
 ];
 
 const exists = async (p) => access(p, constants.F_OK).then(() => true).catch(() => false);

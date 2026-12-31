@@ -6,17 +6,32 @@
 // candidates — title, location, internal ID, direct apply URL — to curate.
 //
 // Output: tracking/ats_candidates.json (staging file the search step reads).
-// Usage:  node dashboard/scripts/fetch_ats.mjs
+// Usage:  node dashboard/scripts/fetch_ats.mjs [--london=off|bridge|all]
+//   London rows are kept for no employer / employers with a Swiss hub (default) / every
+//   employer, in which case the `londonSources` in ats_sources.json are fetched too.
 // This is plain HTTP (global fetch); it works for any caller, agent or human.
 
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { LONDON_SCOPES } from "../public/shared.js";
+import { readJson, writeJsonAtomic } from "../lib/store.mjs";
+import {
+  buildAliasMap,
+  normalizeCompany as normalizeCompanyShared,
+  loadEmployerTiers,
+  makeTierResolver,
+  regionOf,
+  routeFor,
+  londonTrack
+} from "../lib/employers.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..", "..");
 const configPath = resolve(__dirname, "ats_sources.json");
 const outPath = resolve(root, "tracking/ats_candidates.json");
+const candidateConfigPath = resolve(root, "config/candidate.json");
+const candidateExamplePath = resolve(root, "config/candidate.example.json");
 // Verdicts agents have already reached on harvested candidates. Without this the same
 // few hundred rows are re-triaged from scratch every run and the budget goes on
 // re-rejecting known non-fits instead of reading genuinely new postings.
@@ -64,49 +79,133 @@ function htmlToText(raw, max = JD_MAX) {
 }
 
 // Reads JSON that may legitimately not exist yet (first run, or no decisions recorded).
+// Any other failure is reported: silently losing the decision ledger would send every
+// already-rejected row back to the top of the queue.
 async function readJsonSafe(path, fallback) {
   try {
-    return JSON.parse(await readFile(path, "utf8"));
-  } catch {
+    return await readJson(path, fallback);
+  } catch (error) {
+    console.warn(`⚠ ${error.message} Continuing without it.`);
     return fallback;
   }
 }
 
-async function getText(url) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+// ---- Polite HTTP: per-host throttling + retry on rate limits ----
+//
+// Every Workday tenant sits behind the same Cloudflare edge (*.myworkdayjobs.com), so
+// "5 sources in parallel, each paging 5 at a time, then 6 detail fetches at a time"
+// looks like one client hammering one site. From 2026-11-17 onward that tripped HTTP
+// 429 on EVERY harvest and silently dropped 9-13 Workday employers (Julius Baer,
+// Morgan Stanley, BlackRock, Trafigura, Gunvor, Swisscom, Temenos, ...) — a month of
+// zero coverage that looked like "no roles". Requests to a throttled host family now
+// share one small concurrency pool with a minimum gap, and a 429/503 is retried with
+// backoff (honouring Retry-After) instead of being reported as a dead source.
+const HOST_LIMITS = [
+  { key: "workday", re: /(^|\.)myworkdayjobs\.com$/i, concurrency: 2, gapMs: 400 },
+  { key: "google", re: /(^|\.)google\.com$/i, concurrency: 3, gapMs: 150 }
+];
+const DEFAULT_LIMIT = { concurrency: 8, gapMs: 0 };
+const MAX_RETRIES = 3;
+// Circuit breaker: when a host family keeps answering 429 even after backoff, the edge
+// has blocked this client for a while (Cloudflare challenge). Waiting out every request
+// turned one harvest into 10+ minutes, so after BREAKER_TRIPS exhausted requests the
+// family is paused for the rest of the run and its sources fail fast, clearly labelled.
+const BREAKER_TRIPS = 3;
+const pools = new Map();
+const httpStats = { requests: 0, retries: 0, rateLimited: 0 };
+
+function poolFor(url) {
+  let host = "";
+  try { host = new URL(url).hostname; } catch { /* leave blank */ }
+  const rule = HOST_LIMITS.find((r) => r.re.test(host));
+  const key = rule ? rule.key : `host:${host}`;
+  let pool = pools.get(key);
+  if (!pool) {
+    const cfg = rule ?? DEFAULT_LIMIT;
+    pool = { key, active: 0, queue: [], last: 0, concurrency: cfg.concurrency, gapMs: cfg.gapMs, exhausted: 0, tripped: false };
+    pools.set(key, pool);
+  }
+  return pool;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function withPool(url, fn) {
+  const pool = poolFor(url);
+  if (pool.active >= pool.concurrency) await new Promise((r) => pool.queue.push(r));
+  pool.active++;
   try {
-    const res = await fetch(url, { headers: { "User-Agent": UA }, signal: controller.signal });
-    if (!res.ok) return { error: `HTTP ${res.status}` };
-    return { data: await res.text() };
-  } catch (err) {
-    return { error: err.name === "AbortError" ? "timeout" : err.message };
+    const wait = pool.last + pool.gapMs - Date.now();
+    pool.last = Math.max(Date.now(), pool.last + pool.gapMs);
+    if (wait > 0) await sleep(wait);
+    return await fn();
   } finally {
-    clearTimeout(timer);
+    pool.active--;
+    pool.queue.shift()?.();
   }
 }
 
-async function getJson(url, { method = "GET", body } = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      method,
-      headers: {
-        "User-Agent": UA,
-        Accept: "application/json",
-        ...(body ? { "Content-Type": "application/json" } : {})
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: controller.signal
-    });
-    if (!res.ok) return { error: `HTTP ${res.status}` };
-    return { data: await res.json() };
-  } catch (err) {
-    return { error: err.name === "AbortError" ? "timeout" : err.message };
-  } finally {
-    clearTimeout(timer);
+function retryDelayMs(res, attempt) {
+  const ra = Number(res?.headers?.get?.("retry-after"));
+  if (Number.isFinite(ra) && ra > 0) return Math.min(ra * 1000, 30000);
+  return Math.min(1500 * 2 ** attempt, 8000) + Math.floor(Math.random() * 500);
+}
+
+// One request with throttling + retries. `parse` turns a Response into data.
+async function politeFetch(url, init, parse) {
+  const pool = poolFor(url);
+  for (let attempt = 0; ; attempt++) {
+    if (pool.tripped) return { error: `HTTP 429 (rate-limited; ${pool.key} paused for the rest of this harvest)` };
+    // The clock starts when the request leaves the queue. Counting the queueing time made
+    // a busy Workday pool "time out" requests that had never been sent.
+    const controller = new AbortController();
+    let timer;
+    let res;
+    try {
+      httpStats.requests++;
+      res = await withPool(url, () => {
+        timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+        return fetch(url, { ...init, signal: controller.signal });
+      });
+      if (res.status === 429 || res.status === 503) {
+        httpStats.rateLimited++;
+        if (attempt < MAX_RETRIES && !pool.tripped) {
+          httpStats.retries++;
+          await sleep(retryDelayMs(res, attempt));
+          continue;
+        }
+        if (++pool.exhausted >= BREAKER_TRIPS && !pool.tripped) {
+          pool.tripped = true;
+          httpStats.breakersTripped = [...(httpStats.breakersTripped ?? []), pool.key];
+        }
+      } else if (res.ok) {
+        pool.exhausted = 0;
+      }
+      if (!res.ok) return { error: `HTTP ${res.status}` };
+      return { data: await parse(res) };
+    } catch (err) {
+      if (err.name === "AbortError" && attempt < 1) { httpStats.retries++; continue; }
+      return { error: err.name === "AbortError" ? "timeout" : err.message };
+    } finally {
+      clearTimeout(timer);
+    }
   }
+}
+
+async function getText(url) {
+  return politeFetch(url, { headers: { "User-Agent": UA } }, (res) => res.text());
+}
+
+async function getJson(url, { method = "GET", body } = {}) {
+  return politeFetch(url, {
+    method,
+    headers: {
+      "User-Agent": UA,
+      Accept: "application/json",
+      ...(body ? { "Content-Type": "application/json" } : {})
+    },
+    body: body ? JSON.stringify(body) : undefined
+  }, (res) => res.json());
 }
 
 // ---- Provider adapters: normalize to {role, location, internalId, link} ----
@@ -122,10 +221,18 @@ async function fetchGreenhouse(slug) {
       role: j.title,
       location: j.location?.name ?? "",
       internalId: String(j.internal_job_id ?? j.id ?? ""),
+      // The posting id is the one in the public URL; tracked roles often store that one.
+      postingId: String(j.id ?? ""),
       link: j.absolute_url,
       description: htmlToText(j.content)
     }))
   };
+}
+
+// Every city a posting is open in, main one first. Reading only the first city hid roles
+// that are offered in Zurich or London but listed under another office.
+function allLocations(main, others) {
+  return [...new Set([main, ...(others ?? [])].filter(Boolean))].join("; ");
 }
 
 async function fetchLever(slug) {
@@ -136,7 +243,7 @@ async function fetchLever(slug) {
   return {
     jobs: (Array.isArray(data) ? data : []).map((j) => ({
       role: j.text,
-      location: j.categories?.location ?? (j.categories?.allLocations || []).join(", "),
+      location: allLocations(j.categories?.location, j.categories?.allLocations),
       internalId: String(j.id ?? ""),
       link: j.hostedUrl,
       description: (j.descriptionPlain || "").slice(0, JD_MAX)
@@ -152,7 +259,7 @@ async function fetchAshby(slug) {
   return {
     jobs: (data.jobs ?? []).map((j) => ({
       role: j.title,
-      location: j.location ?? j.locationName ?? "",
+      location: allLocations(j.location ?? j.locationName, (j.secondaryLocations ?? []).map((x) => x.location)),
       internalId: String(j.id ?? ""),
       link: j.jobUrl ?? j.applyUrl ?? "",
       description: (j.descriptionPlain || "").slice(0, JD_MAX),
@@ -161,25 +268,33 @@ async function fetchAshby(slug) {
   };
 }
 
-// SmartRecruiters listing endpoint omits the full job description. We do a per-posting
-// detail fetch for Switzerland/Germany/France-located postings (the only locations we
-// care about) to populate the description field, using parallel batches of 8.
-const SR_LOC_HINTS = ["switzerland", "suisse", "schweiz", "ch", "zurich", "zürich", "zug",
-  "geneva", "genève", "gland", "basel", "bern", "lausanne", "lugano",
-  "germany", "münchen", "munich", "france", "paris"];
+// SmartRecruiters lists postings without the job description, so rows that pass the title
+// and location filters get a detail request each, in parallel batches of 8.
+const SR_PAGE = 100;
+const SR_MAX_PAGES = 10;
 const SR_BATCH = 8;
-async function fetchSmartRecruiters(slug) {
-  const { data, error } = await getJson(
-    `https://api.smartrecruiters.com/v1/companies/${slug}/postings?limit=100`
-  );
-  if (error) return { error };
-  const list = data.content ?? [];
+async function fetchSmartRecruiters(source, filters) {
+  const slug = source.slug;
+  // The API returns at most 100 postings per page. Reading only the first page made the
+  // rest of a larger board look closed.
+  const list = [];
+  for (let page = 0; page < SR_MAX_PAGES; page++) {
+    const { data, error } = await getJson(
+      `https://api.smartrecruiters.com/v1/companies/${slug}/postings?limit=${SR_PAGE}&offset=${page * SR_PAGE}`
+    );
+    if (error) {
+      if (page === 0) return { error };
+      break;
+    }
+    list.push(...(data.content ?? []));
+    if ((data.content ?? []).length < SR_PAGE || list.length >= (data.totalFound ?? 0)) break;
+  }
 
   async function enrichPosting(j) {
     const city = j.location?.city ?? "";
     const country = j.location?.country ?? "";
-    const loc = `${city} ${country}`.toLowerCase();
-    const wantDetail = SR_LOC_HINTS.some((h) => loc.includes(h));
+    const location = [city, country].filter(Boolean).join(", ");
+    const wantDetail = matches({ role: j.name, location }, filters);
     let description = "";
     if (wantDetail) {
       const detail = await getJson(`https://api.smartrecruiters.com/v1/companies/${slug}/postings/${j.id}`);
@@ -193,7 +308,7 @@ async function fetchSmartRecruiters(slug) {
     }
     return {
       role: j.name,
-      location: [city, country].filter(Boolean).join(", "),
+      location,
       internalId: String(j.id ?? j.refNumber ?? ""),
       link: `https://jobs.smartrecruiters.com/${slug}/${j.id}`,
       description
@@ -238,8 +353,40 @@ async function fetchWorkday(source, filters) {
   const queries = source.queries ?? [""];
   const byPath = new Map();
   let firstError = null;
+  // Big boards (Nvidia ~2,000 reqs, Salesforce ~1,500) blow past the 20-page cap, so
+  // the target-country rows were an arbitrary slice. `facetLocationTerms` narrows the
+  // board server-side: read the facet tree once, pick the ONE location facet whose
+  // matching values cover the most postings (values inside a facet are OR-ed, different
+  // facets are AND-ed — mixing a country facet with a city facet would intersect to
+  // nothing), and apply it to every query.
+  let appliedFacets = {};
+  let facetUsed = "";
+  if (Array.isArray(source.facetLocationTerms) && source.facetLocationTerms.length) {
+    const probe = await getJson(url, { method: "POST", body: { appliedFacets: {}, limit: 1, offset: 0, searchText: "" } });
+    if (!probe.error) {
+      const terms = source.facetLocationTerms.map((t) => t.toLowerCase());
+      const byParam = new Map();
+      const walk = (node, param) => {
+        for (const v of node.values ?? []) {
+          const p = v.facetParameter || param;
+          if (Array.isArray(v.values)) { walk(v, p); continue; }
+          const d = String(v.descriptor || "").toLowerCase();
+          if (!v.id || !terms.some((t) => d.includes(t))) continue;
+          if (!byParam.has(p)) byParam.set(p, { ids: new Set(), count: 0 });
+          const e = byParam.get(p);
+          if (!e.ids.has(v.id)) { e.ids.add(v.id); e.count += Number(v.count) || 0; }
+        }
+      };
+      for (const f of probe.data.facets ?? []) walk(f, f.facetParameter);
+      const best = [...byParam.entries()].sort((a, b) => b[1].count - a[1].count)[0];
+      if (best && /location|country|region/i.test(best[0])) {
+        appliedFacets = { [best[0]]: [...best[1].ids] };
+        facetUsed = `${best[0]} (${best[1].ids.size} values, ~${best[1].count} postings)`;
+      }
+    }
+  }
   const page = (offset, q) =>
-    getJson(url, { method: "POST", body: { appliedFacets: {}, limit: WORKDAY_PAGE, offset, searchText: q } });
+    getJson(url, { method: "POST", body: { appliedFacets, limit: WORKDAY_PAGE, offset, searchText: q } });
   const absorb = (postings) => {
     let added = 0;
     for (const j of postings ?? []) {
@@ -304,7 +451,7 @@ async function fetchWorkday(source, filters) {
   // endpoint, which also returns `canApply` — a first-class liveness signal that is
   // more reliable than inferring closure from harvest absence.
   const jobs = [...byPath.values()];
-  const inRegion = (j) => SR_LOC_HINTS.some((h) => j.location.toLowerCase().includes(h));
+  const inRegion = (j) => matches(j, filters);
   const unresolved = jobs
     .filter((j) => WORKDAY_MULTI_LOC.test(j.location) && titleAllowed(j.role, filters))
     .slice(0, WORKDAY_UNKNOWN_LOC_CAP);
@@ -329,7 +476,7 @@ async function fetchWorkday(source, filters) {
     );
   }
   for (const j of jobs) delete j.path;
-  return { jobs };
+  return { jobs, ...(facetUsed ? { facetUsed } : {}) };
 }
 
 // Google careers isn't a standard ATS. Its results page (google.com, NOT the
@@ -424,7 +571,7 @@ async function fetchGoogle(source) {
 const SF_PAGE = 25;
 const SF_MAX_PAGES = 8;
 const SF_DETAIL_BATCH = 6;
-async function fetchSuccessFactors(source) {
+async function fetchSuccessFactors(source, filters) {
   const { host } = source;
   if (!host) return { error: "successfactors source needs a host" };
   const queries = source.queries ?? ["engineer", "developer", "software"];
@@ -464,7 +611,7 @@ async function fetchSuccessFactors(source) {
 
   // Hydrate descriptions for target-region rows only (keeps the run bounded).
   const jobs = [...byId.values()];
-  const wanted = jobs.filter((j) => SR_LOC_HINTS.some((h) => j.location.toLowerCase().includes(h)));
+  const wanted = jobs.filter((j) => matches(j, filters));
   for (let i = 0; i < wanted.length; i += SF_DETAIL_BATCH) {
     await Promise.allSettled(
       wanted.slice(i, i + SF_DETAIL_BATCH).map(async (j) => {
@@ -487,32 +634,12 @@ async function fetchSuccessFactors(source) {
 
 // ---- Candidate identity, tagging and scoring ----
 
-// Company names arrive as legal entities — "On AG", "Bank Julius Bär & Co. AG",
-// "Zürich Versicherungs-Gesellschaft AG" — and must collapse to the same key as our own
-// labels ("On (On Running)", "Julius Baer") or an aggregator row double-logs a posting
-// the ATS harvest already carries.
-const COMPANY_NOISE = /\b(ag|sa|sarl|gmbh|ltd|limited|plc|inc|holding|holdings|group|gruppe|groupe|bank|banque|cie|co|company|schweiz|suisse|switzerland|international|beteiligungen|engineering|services|solutions)\b/g;
-// Explicit variant -> canonical map, filled from ats_sources.json. Diacritic folding and
-// suffix stripping get most of the way, but not all: "On AG" and "On (On Running)" share
-// no usable stem. An auditable alias list beats a clever heuristic that silently merges
-// two genuinely different employers.
+// Company identity lives in ../lib/employers.mjs (shared with the dashboard server so a
+// company resolves to the same key — and the same sponsorship tier — everywhere).
+// Explicit variant -> canonical map, filled from ats_sources.json `companyAliases`.
 let COMPANY_ALIASES = new Map();
-
-// Fold diacritics to the BASE letter and collapse the German digraphs onto it too, so
-// "Bär", "Baer" and "Bar" — and "Zühlke" vs "Zuhlke" — all land on one key. Folding only
-// one way (ä -> ae) would fix Julius Baer while breaking Zühlke.
-function foldDiacritics(s) {
-  return s.normalize("NFD").replace(/[̀-ͯ]/g, "")
-    .replace(/ae/g, "a").replace(/oe/g, "o").replace(/ue/g, "u").replace(/ss/g, "s");
-}
-
 function normalizeCompany(name) {
-  const base = foldDiacritics(String(name || "").toLowerCase())
-    .replace(/\([^)]*\)/g, " ")   // "On (On Running)" -> "on"
-    .replace(/[&.,()\/]/g, " ")
-    .replace(COMPANY_NOISE, " ")
-    .replace(/[^a-z0-9]+/g, "");
-  return COMPANY_ALIASES.get(base) ?? base;
+  return normalizeCompanyShared(name, COMPANY_ALIASES);
 }
 
 // Stable identity for a posting ACROSS harvests. internalId is the strongest signal;
@@ -530,6 +657,8 @@ function candidateKey(c) {
 // never drop a row. Every silent-loss bug in this file's history (gland/England,
 // cto/Director, ", ch"/Shanghai) came from a filter deciding on its own that something
 // was irrelevant, so judgement stays with the agent and this only reorders the queue.
+// (The separate hard-exclusion rules further down move rows to excluded[] WITH a reason —
+// visible and recoverable, never silently lost.)
 const RE_DEV_FIRST = /software engineer|software developer|backend|back-end|full.?stack|platform engineer|staff engineer|principal engineer|applied ai|forward deployed|machine learning engineer|ml engineer|quant|programmer|entwickler|développeur/i;
 const RE_SENIORITY = /\b(senior|sr\.?|lead|leitende|staff|principal|head of|vice president|vp|director|architekt|architect)\b/i;
 const RE_OPS = /devops|sre\b|site reliability|security engineer|infrastructur|network engineer|\bsap\b|abap|m365|sharepoint|citrix|helpdesk|service desk|observability|kubernetes|openshift|ansible|terraform|system engineer|systems engineer|operation/i;
@@ -550,6 +679,87 @@ function isGermanOnlyAd(text) {
   const de = (text.match(RE_DE_WORDS) || []).length;
   const en = (text.match(RE_EN_WORDS) || []).length;
   return de >= 15 && de > 3 * en;
+}
+
+// ---- Hard exclusions (family decisions, Dec 2026) ----
+//
+// The tags above only rank. Some patterns, though, were rejected by the family so often
+// ("15+ years — please read properly!", "this is a managerial role!", "no contracts",
+// "German ad") that leaving them in the queue cost attention and trust every run. These
+// rules move such rows OUT of candidates[] into excluded[] — with the reason — so they
+// are never silently lost (an agent can still read and rescue one), but they no longer
+// reach the shortlist. Each rule is a high-precision pattern and can be switched off in
+// ats_sources.json `hardExcludes`. A row that already maps to a tracked role (priorVerdict
+// LOGGED) is never excluded, so re-verification of tracked roles is unaffected.
+const RE_PERMIT_REQUIRED = new RegExp([
+  String.raw`\b(valid|existing|current)\s+(swiss|ch|eu)?\s*(work|residence)\s*(permit|authori[sz]ation)\b[^.]{0,60}\b(required|mandatory|is a must|needed|essential|necessary)`,
+  String.raw`\b(eu|eu\/efta|eu or efta|efta|swiss or eu|swiss\/eu|ch\/eu)\s+(citizenship|passport|nationality|national)\b[^.]{0,40}\b(required|mandatory|only|is a must)`,
+  String.raw`\bonly\b[^.]{0,40}\b(swiss|eu|efta)\b[^.]{0,30}\b(citizens|nationals|residents|passport holders)\b`,
+  String.raw`\b(swiss|eu)\s+(and|or)\s+(eu|efta|swiss)\s+residents\b`,
+  String.raw`\bright to work in (switzerland|the eu)\b[^.]{0,40}\b(required|mandatory|is a must)`,
+  String.raw`\b(only|exclusively)\b[^.]{0,30}\b(accept|consider)\b[^.]{0,40}\b(right to work|work permit|eligib)`,
+  String.raw`\b(only|exclusively)\b[^.]{0,40}\bcandidates\b[^.]{0,30}\b(valid|existing)\b[^.]{0,20}\b(work|residence)\s*permit`,
+  String.raw`\beligib(le|ility) to work in switzerland\b[^.]{0,20}\((swiss|ch)\s+permit or eu`,
+  String.raw`\bswiss (work )?permit or eu\/?efta`,
+  String.raw`\b(unable|not able|cannot|can't|can not|do not|don't|will not|won't)\s+(to\s+)?(offer|provide|support)?\s*(visa|work[- ]permit|immigration)?\s*sponsor`,
+  String.raw`\bno\s+(visa|work[- ]permit)?\s*sponsorship\b`,
+  String.raw`\b(gültige|gueltige)\s+(schweizer\s+)?(arbeits|aufenthalts)bewilligung\b`,
+  String.raw`\b(arbeits|aufenthalts)bewilligung\b[^.]{0,40}\b(vorausgesetzt|erforderlich|zwingend|notwendig)`,
+  String.raw`\bpermis de travail (valide|valable|suisse)\b`
+].join("|"), "i");
+const RE_FIXED_TERM = /\bexternal payroll\b|\bcontract through\b|\bfixed[- ]term\b|\bbefristet\b|\bfreelance\b|\b\d{1,2}[- ]?(month|months|monate|mois)\b[^.]{0,20}\b(contract|assignment|vertrag|mission|projekt|project)\b|\btemporary (contract|assignment|position|role)\b|\b(cdd|contrat à durée déterminée)\b/i;
+// "10+ years", "minimum of 12 years", "15 years of experience", "12-15 years" — lower bound wins.
+const RE_YEARS = /\b(?:minimum (?:of )?|at least |over )?(\d{1,2})\s*(?:\+|plus)?\s*(?:(?:-|–|to)\s*\d{1,2}\s*)?(?:\+\s*)?(?:years?|yrs|jahre|ans)\b[^.]{0,70}?\b(?:experience|erfahrung|expérience|industry|in (?:software|engineering|building))/gi;
+const DEFAULT_MANAGER_TITLE_RE = /\b(head of|engineering manager|manager,?\s+(software\s+)?engineering|software (development|engineering) manager|director of|senior director|(vp|vice president),?\s+(of\s+)?engineering|chief\b|cto\b|teamleiter|leiter\b|leiterin\b|responsable d'équipe)/i;
+
+// Company boilerplate ("building on more than 30 years of investing experience",
+// "our 25 years of industry experience") must not read as a requirement on the candidate.
+const RE_FIRM_HISTORY = /\b(our|we|we've|we have|firm|firm's|company|founded|history|heritage|track record|building on|since|decades?)\b[^.]{0,40}$/i;
+function maxRequiredYears(text) {
+  let max = 0;
+  for (const m of text.matchAll(RE_YEARS)) {
+    const n = Number(m[1]);
+    if (n > 25) continue; // nobody hires engineers on a 26+ year bar; it is boilerplate
+    const before = text.slice(Math.max(0, m.index - 60), m.index);
+    if (RE_FIRM_HISTORY.test(before)) continue;
+    if (n > max) max = n;
+  }
+  return max;
+}
+
+// The permit rule is about a Swiss/EU permit. "We cannot sponsor UK visas" is no obstacle
+// for a London role, so UK rows are exempt.
+function permitBlocked(c, { needsSponsorship, region }) {
+  return needsSponsorship && !["LONDON", "UK"].includes(region) && RE_PERMIT_REQUIRED.test(`${c.role}\n${c.description || ""}`);
+}
+
+function hardExcludeReasons(c, rules, { needsSponsorship, region, tier, managerTitleRe }) {
+  if (!rules || rules.enabled === false) return [];
+  if (c.priorVerdict === "LOGGED") return [];
+  const title = String(c.role || "");
+  const text = `${title}\n${c.description || ""}`;
+  const reasons = [];
+  if (rules.closedPostings !== false && c.canApply === false) reasons.push("closed: ATS reports the posting cannot be applied to");
+  if (rules.permitRequired !== false && permitBlocked(c, { needsSponsorship, region })) {
+    reasons.push("permit-required: ad demands an existing Swiss/EU work authorisation or rules out sponsorship");
+  }
+  if (rules.germanOnly !== false && isGermanOnlyAd(text) && !RE_NO_GERMAN_NEEDED.test(text)) {
+    reasons.push("german-only: ad written entirely in German");
+  }
+  // International organisations hire on limited-duration contracts as standard; that is
+  // the price of their permit-free route, so the fixed-term rule does not apply to them.
+  if (rules.fixedTerm !== false && tier !== "IO" && RE_FIXED_TERM.test(text)) {
+    reasons.push("fixed-term: contract / external payroll / time-limited assignment");
+  }
+  const maxYears = Number(rules.maxRequiredYears) || 0;
+  if (maxYears > 0) {
+    const req = maxRequiredYears(text);
+    if (req > maxYears) reasons.push(`years: asks for ${req}+ years (limit ${maxYears})`);
+  }
+  if (rules.peopleManagerTitles !== false && managerTitleRe.test(title)) {
+    reasons.push("people-manager: managerial title");
+  }
+  return reasons;
 }
 
 function tagCandidate(c, consultancyKeys) {
@@ -576,8 +786,8 @@ function tagCandidate(c, consultancyKeys) {
   return { tags, fitScore: score };
 }
 
-// Adapters take (source, filters); only Workday currently needs the filters, to
-// decide which unresolved multi-location rows are worth a detail fetch.
+// Adapters take (source, filters); those that need a request per job description use the
+// filters to spend it only on rows that will be kept.
 // Goldman Sachs runs its own careers platform (higher.gs.com) rather than a standard
 // ATS. Its Apollo gateway exposes an unauthenticated `roleSearch` query returning
 // title, corporate title, division, locations, full HTML description, salary band and
@@ -702,14 +912,64 @@ async function fetchJobsCh(source) {
   return { jobs: [...byId.values()] };
 }
 
+// amazon.jobs exposes a public JSON search. Filter server-side by ISO-3 country code
+// (CHE for Zurich/Geneva; GBR feeds the London-bridge track) and by job category so a
+// country query does not page through warehouse and retail reqs. RIVR has its own Lever
+// source, so its rows are dropped here to avoid double-listing.
+// Source shape: { provider:"amazonjobs", countries:["CHE","GBR"], categories:["software-development"] }
+const AMAZON_PAGE = 100;
+const AMAZON_MAX_PAGES = 8;
+async function fetchAmazonJobs(source) {
+  const countries = source.countries ?? ["CHE"];
+  const categories = source.categories ?? ["software-development"];
+  const byId = new Map();
+  let firstError = null;
+  for (const country of countries) {
+    for (const category of categories) {
+      for (let page = 0; page < AMAZON_MAX_PAGES; page++) {
+        const url = "https://www.amazon.jobs/en/search.json?"
+          + `normalized_country_code%5B%5D=${encodeURIComponent(country)}`
+          + `&category%5B%5D=${encodeURIComponent(category)}`
+          + `&result_limit=${AMAZON_PAGE}&offset=${page * AMAZON_PAGE}&sort=recent`;
+        const { data, error } = await getJson(url);
+        if (error) {
+          if (byId.size === 0) firstError = error;
+          break;
+        }
+        const jobs = data.jobs ?? [];
+        for (const j of jobs) {
+          const id = String(j.id_icims || j.id || "");
+          if (!id || byId.has(id)) continue;
+          if (/\bRIVR\b/.test(j.title || "")) continue;
+          const description = [j.description, j.basic_qualifications && `Basic qualifications:\n${j.basic_qualifications}`,
+            j.preferred_qualifications && `Preferred qualifications:\n${j.preferred_qualifications}`]
+            .filter(Boolean).map((t) => htmlToText(t)).join("\n\n");
+          byId.set(id, {
+            role: j.title,
+            location: j.normalized_location || j.location || "",
+            internalId: id,
+            link: `https://www.amazon.jobs${j.job_path || `/en/jobs/${id}`}`,
+            description,
+            postedAt: (() => { const d = new Date(j.posted_date || ""); return Number.isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10); })()
+          });
+        }
+        if (jobs.length < AMAZON_PAGE) break;
+      }
+    }
+  }
+  if (firstError && byId.size === 0) return { error: firstError };
+  return { jobs: [...byId.values()] };
+}
+
 const providers = {
+  amazonjobs: (s) => fetchAmazonJobs(s),
   greenhouse: (s) => fetchGreenhouse(s.slug),
   lever: (s) => fetchLever(s.slug),
   ashby: (s) => fetchAshby(s.slug),
-  smartrecruiters: (s) => fetchSmartRecruiters(s.slug),
+  smartrecruiters: (s, f) => fetchSmartRecruiters(s, f),
   workday: (s, f) => fetchWorkday(s, f),
   google: (s) => fetchGoogle(s),
-  successfactors: (s) => fetchSuccessFactors(s),
+  successfactors: (s, f) => fetchSuccessFactors(s, f),
   goldman: (s) => fetchGoldman(s),
   jobsch: (s) => fetchJobsCh(s)
 };
@@ -763,50 +1023,82 @@ function locationMatches(loc, terms) {
 
 function matches(job, filters) {
   const loc = String(job.location || "").toLowerCase();
-  const locOk = filters.locationFilters.length === 0 || locationMatches(loc, filters.locationFilters);
+  const locOk = filters.locationFilters.length === 0
+    || locationMatches(loc, filters.locationFilters)
+    || Boolean(londonTrack({ region: regionOf(job.location), bridge: filters.bridge, london: filters.london }));
   return locOk && titleAllowed(job.role, filters);
+}
+
+// The candidate's sponsorship need decides whether permit-related rules apply at all.
+// Prefer the explicit flag; fall back to reading the free-text brief.
+async function loadNeedsSponsorship() {
+  const cand = (await readJsonSafe(candidateConfigPath, null)) || (await readJsonSafe(candidateExamplePath, {}));
+  const brief = cand?.searchBrief ?? {};
+  if (typeof brief.needsSponsorship === "boolean") return brief.needsSponsorship;
+  return /must sponsor|needs? (visa )?sponsorship|no swiss work permit|requires? (a )?(work )?permit/i.test(String(brief.sponsorship || ""));
+}
+
+function readLondonArg(args) {
+  const value = args.find((a) => a.startsWith("--london="))?.slice("--london=".length) ?? "bridge";
+  if (!LONDON_SCOPES.includes(value)) throw new Error(`--london must be one of ${LONDON_SCOPES.join(", ")}`);
+  return value;
 }
 
 async function main() {
   const config = JSON.parse(await readFile(configPath, "utf8"));
+  const london = readLondonArg(process.argv.slice(2));
   // variant -> canonical, both sides normalized with aliases disabled (map is empty here).
-  COMPANY_ALIASES = new Map(
-    Object.entries(config.companyAliases ?? {}).map(([variant, canonical]) => [
-      normalizeCompany(variant),
-      normalizeCompany(canonical)
-    ])
-  );
+  COMPANY_ALIASES = buildAliasMap(config.companyAliases ?? {});
   const filters = {
     locationFilters: (config.locationFilters ?? []).map((s) => s.toLowerCase()),
     titleIncludes: (config.titleIncludes ?? []).map((s) => s.toLowerCase()),
     titleExcludes: (config.titleExcludes ?? []).map((s) => s.toLowerCase())
   };
+  const tierResolver = makeTierResolver(await loadEmployerTiers(), COMPANY_ALIASES);
+  const needsSponsorship = await loadNeedsSponsorship();
+  const hardRules = config.hardExcludes ?? {};
+  const managerTitleRe = Array.isArray(hardRules.managerTitlePatterns) && hardRules.managerTitlePatterns.length
+    ? new RegExp(hardRules.managerTitlePatterns.join("|"), "i")
+    : DEFAULT_MANAGER_TITLE_RE;
 
   // Sources are fetched with bounded concurrency — the work is almost entirely
   // network wait, and paging the big Workday boards serially took minutes. Results
   // are written back by index so the output order stays identical to the config
-  // order regardless of which source finishes first.
-  const sources = config.sources ?? [];
+  // order regardless of which source finishes first. Per-host throttling (politeFetch)
+  // keeps the shared Workday edge from rate-limiting us.
+  const sources = [...(config.sources ?? []), ...(london === "all" ? config.londonSources ?? [] : [])];
   const perSource = new Array(sources.length);
 
-  async function runSource(source, index) {
-    const provider = providers[source.provider];
+  async function runSource(rawSource, index) {
+    const provider = providers[rawSource.provider];
     if (!provider) {
-      perSource[index] = { report: { ...source, fetched: 0, kept: 0, error: "unknown provider" }, candidates: [] };
+      perSource[index] = { report: { ...rawSource, fetched: 0, kept: 0, error: "unknown provider" }, candidates: [] };
       return;
     }
+    const sourceTier = tierResolver(rawSource.company);
+    const bridge = sourceTier.bridge && rawSource.provider !== "jobsch";
+    // Large Workday boards are read through keyword queries, some of them city names.
+    const source = london === "all" && rawSource.queries?.includes("Zurich")
+      ? { ...rawSource, queries: [...rawSource.queries, "London"] }
+      : rawSource;
     // A source may set its own, wider location scope with `locationFilters`. Those rows sort
     // after the primary region and carry a scopeNote; the run's scope decides whether they count.
     const wider = Array.isArray(source.locationFilters) && source.locationFilters.length > 0;
-    const sourceFilters = wider
-      ? { ...filters, locationFilters: source.locationFilters.map((s) => s.toLowerCase()) }
-      : filters;
-    const { jobs, error } = await provider(source, sourceFilters);
+    const sourceFilters = {
+      ...filters,
+      locationFilters: wider ? source.locationFilters.map((s) => s.toLowerCase()) : filters.locationFilters,
+      bridge,
+      // A source with its own location scope is not subject to the London option.
+      london: wider ? "off" : london
+    };
+    const t0 = Date.now();
+    const { jobs, error, facetUsed } = await provider(source, sourceFilters);
     if (error) {
-      perSource[index] = { report: { ...source, fetched: 0, kept: 0, error }, candidates: [] };
+      perSource[index] = { report: { company: source.company, provider: source.provider, fetched: 0, kept: 0, error }, candidates: [] };
       return;
     }
     const kept = jobs.filter((j) => matches(j, sourceFilters));
+    const trackOf = (j) => londonTrack({ region: regionOf(j.location), bridge, london: sourceFilters.london });
     perSource[index] = {
       candidates: kept.map((j) => ({
         // Aggregator rows carry their own employer; ATS rows take it from the source.
@@ -815,6 +1107,7 @@ async function main() {
         ...(j.sourceType ? { sourceType: j.sourceType } : {}),
         ...(j.postedAt ? { postedAt: j.postedAt } : {}),
         ...(j.languageSkills?.length ? { languageSkills: j.languageSkills } : {}),
+        ...(j.canApply === false ? { canApply: false } : {}),
         role: j.role,
         location: j.location,
         internalId: j.internalId,
@@ -823,6 +1116,7 @@ async function main() {
         // cover letters without web fetches. Empty for sources that don't expose it.
         description: j.description || "",
         comp: j.comp || "",
+        ...(trackOf(j) ? { track: trackOf(j) } : {}),
         ...(wider
           ? { scopeNote: "Outside the default region. In scope only when the run prompt widens the search for this employer; otherwise skip." }
           : {})
@@ -836,7 +1130,10 @@ async function main() {
         provider: source.provider,
         fetched: jobs.length,
         kept: kept.length,
-        allInternalIds: jobs.map((j) => String(j.internalId || "")).filter(Boolean)
+        ms: Date.now() - t0,
+        ...(bridge ? { bridge: true } : {}),
+        ...(facetUsed ? { facetUsed } : {}),
+        allInternalIds: [...new Set(jobs.flatMap((j) => [j.internalId, j.postingId]).map((x) => String(x || "")).filter(Boolean))]
       }
     };
   }
@@ -878,14 +1175,21 @@ async function main() {
   // live in ats_sources.json, never in this file.
   const primaryFilters = (config.primaryLocationFilters ?? []).map((s) => s.toLowerCase());
   const isPrimary = (c) => locationMatches(String(c.location || "").toLowerCase(), primaryFilters);
+  // Queue bands: primary region, then London, then the backup tier.
+  const band = (c) => (isPrimary(c) ? 0 : c.track ? 1 : 2);
 
   // Carry `firstSeen` across harvests and mark what is genuinely new. Without this the
   // file looks identical every run and an agent has no way to tell a posting it already
   // rejected last week from one that appeared this morning.
   const previous = await readJsonSafe(outPath, { candidates: [] });
   const firstSeenByKey = new Map();
-  for (const c of previous.candidates ?? []) {
-    if (c.firstSeen) firstSeenByKey.set(candidateKey(c), c.firstSeen);
+  for (const c of [...(previous.candidates ?? []), ...(previous.excluded ?? [])]) {
+    if (c.firstSeen) firstSeenByKey.set(c.key || candidateKey(c), c.firstSeen);
+  }
+  // Rows seen earlier but outside that harvest's London scope: without these, switching
+  // London on and off would present every London row as new each time.
+  for (const [key, date] of Object.entries(previous.outOfScopeFirstSeen ?? {})) {
+    if (!firstSeenByKey.has(key)) firstSeenByKey.set(key, date);
   }
   // Verdicts agents already reached. Stamped onto the row so the prompt can say
   // "skip what you have already rejected unless it changed".
@@ -893,13 +1197,20 @@ async function main() {
   const today = new Date().toISOString().slice(0, 10);
   const consultancyKeys = new Set((config.consultancyEmployers ?? []).map(normalizeCompany));
 
+  // Tier bonus: for a candidate who needs a Swiss permit, the employer's willingness to
+  // run a third-country case matters as much as the posting fit. Applied to Swiss rows
+  // only — in Munich/Paris the permit is a formality, and London needs none.
+  const TIER_BONUS = { A: 2, IO: 2, B: 0, C: -2 };
+
   let newCount = 0;
+  const kept = [];
+  const excluded = [];
+  const excludedByRule = {};
   for (const c of deduped) {
     const key = candidateKey(c);
     c.key = key;
     c.firstSeen = firstSeenByKey.get(key) ?? today;
     c.isNew = !firstSeenByKey.has(key);
-    if (c.isNew) newCount++;
     const prior = decisions[key];
     if (prior) {
       c.priorVerdict = prior.verdict;
@@ -907,51 +1218,92 @@ async function main() {
       if (prior.roleId) c.priorRoleId = prior.roleId;
       if (prior.date) c.priorDate = prior.date;
     }
+    const tierInfo = tierResolver(c.company, { aggregator: c.sourceType === "aggregator" });
+    const region = regionOf(c.location);
+    c.employerTier = tierInfo.tier;
+    if (!tierInfo.known) c.tierInferred = true;
+    if (tierInfo.bridge) c.bridge = true;
+    if (tierInfo.swissHub) c.swissHub = tierInfo.swissHub;
+    c.route = routeFor({ tier: tierInfo.tier, region, bridge: tierInfo.bridge, needsSponsorship });
+
     // Tag on the FULL description, before the region clamp truncates it.
     const { tags, fitScore } = tagCandidate(c, consultancyKeys);
+    if (permitBlocked(c, { needsSponsorship, region })) tags.push("permit-required");
     if (tags.length) c.tags = tags;
-    c.fitScore = fitScore + (c.isNew ? 1 : 0);
+    c.fitScore = fitScore + (c.isNew ? 1 : 0) + (needsSponsorship && region === "CH" ? TIER_BONUS[tierInfo.tier] ?? 0 : 0);
     delete c.languageSkills; // structured input to the tags; no need to ship it onward
+
+    const reasons = hardExcludeReasons(c, hardRules, { needsSponsorship, region, tier: tierInfo.tier, managerTitleRe });
+    if (reasons.length) {
+      for (const r of reasons) {
+        const rule = r.split(":")[0];
+        excludedByRule[rule] = (excludedByRule[rule] ?? 0) + 1;
+      }
+      excluded.push({
+        key, company: c.company, role: c.role, location: c.location, link: c.link,
+        internalId: c.internalId, employerTier: c.employerTier, firstSeen: c.firstSeen, reasons
+      });
+      continue;
+    }
+    if (c.isNew) newCount++;
+    kept.push(c);
   }
 
-  // Primary region still dominates the ordering; fitScore only breaks ties within a
-  // tier, so the developer-first rows rise above the ops/consultancy volume instead of
-  // being buried by source order. Nothing is removed — this is purely a queue order.
-  const ordered = [...deduped].sort((a, b) =>
-    (primaryFilters.length ? Number(isPrimary(b)) - Number(isPrimary(a)) : 0)
+  // Band (primary > London bridge > backup) dominates; fitScore only breaks ties within a
+  // band, so the developer-first, sponsor-likely rows rise above the ops/consultancy
+  // volume instead of being buried by source order.
+  const ordered = [...kept].sort((a, b) =>
+    (primaryFilters.length ? band(a) - band(b) : 0)
     || b.fitScore - a.fitScore
     || Number(b.isNew) - Number(a.isNew)
   );
   const primaryCount = primaryFilters.length ? ordered.filter(isPrimary).length : 0;
+  const bridgeCount = ordered.filter((c) => c.track === "london-bridge").length;
+  const londonCount = ordered.filter((c) => c.track === "london").length;
+  const outOfScopeFirstSeen = { ...(previous.outOfScopeFirstSeen ?? {}) };
+  for (const c of previous.candidates ?? []) if (c.track && c.firstSeen) outOfScopeFirstSeen[c.key] = c.firstSeen;
+  for (const c of [...ordered, ...excluded]) delete outOfScopeFirstSeen[c.key];
 
   // Clamp descriptions only now that primary/backup is known, so top-region rows keep
   // more of their text than the backup tier.
   for (const c of ordered) {
-    c.description = clampJd(c.description, isPrimary(c) ? JD_PRIMARY_MAX : JD_BACKUP_MAX);
+    c.description = clampJd(c.description, band(c) <= 1 ? JD_PRIMARY_MAX : JD_BACKUP_MAX);
   }
 
+  const failed = sourceReport.filter((s) => s.error);
   const out = {
     meta: {
       fetchedAt: new Date().toISOString(),
-      sourceCount: (config.sources ?? []).length,
+      sourceCount: sources.length,
+      london,
+      sourcesFailed: failed.map((s) => `${s.company}: ${s.error}`),
       candidateCount: ordered.length,
       primaryCount,
+      bridgeCount,
+      londonCount,
       newCount,
-      note: "Live ATS-API candidates for the search agent to curate (rubric/dedupe/salary). Not yet filtered against roles[] — cross-check before logging. Sorted PRIMARY-REGION-FIRST (see primaryLocationFilters in ats_sources.json): the first `primaryCount` entries are in the candidate's top-tier target region; work those to exhaustion before the backup tier. `sourceReport[].allInternalIds` lists every requisition id fetched per source — an id present there but absent from candidates[] was FILTERED OUT (wrong city/title), NOT closed; do not archive on that basis. `description` keeps the START and the END of the job ad; a long one has its MIDDLE replaced by '[… middle of description elided …]'. The end is preserved deliberately, because required years, language demands and work-authorization notes live there — so judge level/language/permit from the text AFTER the marker, and treat the marker as elided boilerplate, not as a missing requirement. TRIAGE ORDER: rows are sorted primary-region first, then by `fitScore`. `isNew` marks postings not present in the previous harvest and `newCount` counts them — work those FIRST. `priorVerdict`/`priorReason` carry a decision an agent already recorded in tracking/candidate_decisions.json: do NOT re-litigate a REJECTED row unless its title or description changed, and append your own new rejections to that file keyed by `key`. `tags` are deterministic hints, not verdicts — `developer-first`, `senior`, `ops-shaped`, `consultancy`, `language-bar` (German/French required), `german-only` (ad written entirely in German with no explicit 'German not required' statement — EXCLUDE these per the rubric), `contract` (external payroll), `weak-language` (C++/C#), `aggregator`. They rank the queue; the rubric still decides. `aggregator` rows come from a job board rather than an employer ATS: log them with linkStatus UNVERIFIED and a statusNote saying the employer-site link is unresolved, then upgrade the link when you find the employer's own posting."
+      excludedCount: excluded.length,
+      excludedByRule,
+      needsSponsorship,
+      http: httpStats,
+      note: "Live ATS-API candidates for the search agent to curate (rubric/dedupe/salary). Not yet filtered against roles[] — cross-check before logging. QUEUE ORDER: primary region first (the first `primaryCount` rows), then LONDON (`track:\"london-bridge\"`, `bridgeCount` rows: employers that also have a real Swiss engineering hub; and, only when `meta.london` is \"all\", `track:\"london\"`, `londonCount` rows: every other employer), then the backup tier (Munich/Paris). Within a band rows are sorted by `fitScore`, which includes the employer's sponsorship tier for Swiss rows. EMPLOYER TIER (`employerTier`, from dashboard/scripts/employer_tiers.json; `tierInferred:true` = default guess): A = sponsors third-country hires routinely, IO = international organisation outside the quota system, B = sponsors selectively (referral/recruiter first), C = rarely sponsors (warm intro only). `route` is the recommended way in (APPLY / REFERRAL_FIRST / WARM_INTRO_ONLY / LONDON_BRIDGE / UK_DIRECT / EU_TRACK). HARD EXCLUSIONS: rows matching a family rule (permit-required, german-only, fixed-term, years above the limit, people-manager title, ATS-closed) are NOT in candidates[] — they are listed in `excluded[]` with `reasons`, so nothing is silently lost; do not log them unless you read the ad and the rule clearly misfired (say so in the run summary). `sourceReport[].allInternalIds` lists every requisition id fetched per source — an id present there but absent from candidates[] was FILTERED OUT or EXCLUDED, NOT closed; do not archive on that basis. `meta.sourcesFailed` lists sources that errored this harvest — absence from those employers means nothing. `description` keeps the START and the END of the job ad; a long one has its MIDDLE replaced by '[… middle of description elided …]' — judge level/language/permit from the text AFTER the marker. `isNew` marks postings not present in the previous harvest — work those FIRST. `priorVerdict`/`priorReason` carry a decision already recorded in tracking/candidate_decisions.json: do NOT re-litigate a REJECTED row unless its title or description changed. `tags` are deterministic hints — developer-first, senior, ops-shaped, consultancy, language-bar, german-only, contract, weak-language, permit-required, aggregator. `aggregator` rows come from a job board: log them with linkStatus UNVERIFIED and resolve the employer link later."
     },
     sourceReport,
-    candidates: ordered
+    candidates: ordered,
+    excluded,
+    outOfScopeFirstSeen
   };
 
-  await mkdir(dirname(outPath), { recursive: true });
-  await writeFile(outPath, JSON.stringify(out, null, 2) + "\n", "utf8");
+  await writeJsonAtomic(outPath, out);
 
-  const ok = sourceReport.filter((s) => !s.error).length;
+  const ok = sourceReport.length - failed.length;
   console.log(
-    `ATS harvest: ${ordered.length} candidates (${primaryCount} in primary region, listed first) from ${ok}/${sourceReport.length} sources -> tracking/ats_candidates.json`
+    `ATS harvest: ${ordered.length} candidates (${primaryCount} primary, ${bridgeCount} London at Swiss-linked employers, ${londonCount} other London) + ${excluded.length} auto-excluded from ${ok}/${sourceReport.length} sources -> tracking/ats_candidates.json`
   );
+  console.log(`  HTTP: ${httpStats.requests} requests, ${httpStats.rateLimited} rate-limited responses, ${httpStats.retries} retries`);
+  if (Object.keys(excludedByRule).length) console.log(`  Excluded by rule: ${JSON.stringify(excludedByRule)}`);
   for (const s of sourceReport) {
-    console.log(`  ${s.error ? "✗" : "✓"} ${s.company} (${s.provider}): ${s.error ? s.error : `${s.kept}/${s.fetched} kept`}`);
+    console.log(`  ${s.error ? "✗" : "✓"} ${s.company} (${s.provider}): ${s.error ? s.error : `${s.kept}/${s.fetched} kept`}${s.facetUsed ? ` [facet ${s.facetUsed}]` : ""}`);
   }
 }
 

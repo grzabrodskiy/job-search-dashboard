@@ -1,5 +1,5 @@
 {
-  "_README": "Config for fetch_ats.mjs. Each source pulls live postings from an employer's ATS JSON API (NOT HTML scraping), so it is not bot-blocked the way WebFetch is. Add employers here as their ATS slug is confirmed. Supported providers: greenhouse, lever, ashby, smartrecruiters, workday, successfactors, google. Slugs are the account name in the ATS URL (e.g. job-boards.greenhouse.io/<slug>, jobs.lever.co/<slug>, jobs.ashbyhq.com/<slug>, jobs.smartrecruiters.com/<slug>). For workday set slug to '<tenant>/<site>' and host to the *.myworkdayjobs.com host. For successfactors omit slug and set 'host' to the SAP career-site host (e.g. jobs.six-group.com, careers.swissre.com) plus 'queries'; note the SF career host answers plain HTTP even when the employer's corporate marketing site is bot-walled. For google omit slug and instead set 'locations' (array of 'City, Country') and 'queries' (array of search terms).",
+  "_README": "Config for fetch_ats.mjs. Each source pulls live postings from an employer's ATS JSON API (NOT HTML scraping), so it is not bot-blocked the way WebFetch is. Add employers here as their ATS slug is confirmed. Supported providers: greenhouse, lever, ashby, smartrecruiters, workday, successfactors, google, goldman, jobsch, amazonjobs. Slugs are the account name in the ATS URL (e.g. job-boards.greenhouse.io/<slug>, jobs.lever.co/<slug>, jobs.ashbyhq.com/<slug>, jobs.smartrecruiters.com/<slug>). For workday set slug to '<tenant>/<site>' and host to the *.myworkdayjobs.com host. For successfactors omit slug and set 'host' to the SAP career-site host (e.g. jobs.six-group.com, careers.swissre.com) plus 'queries'; note the SF career host answers plain HTTP even when the employer's corporate marketing site is bot-walled. For google omit slug and instead set 'locations' (array of 'City, Country') and 'queries' (array of search terms). For very large Workday boards add `facetLocationTerms` (e.g. ['switzerland','united kingdom']) so the board is narrowed server-side to those countries instead of being truncated at 20 pages. For amazonjobs set `countries` (ISO-3, e.g. CHE, GBR) and `categories` (amazon.jobs category slugs).",
   "_PRIMARY_README": "primaryLocationFilters is the TOP-TIER slice of locationFilters — the candidate's #1 target region (see searchBrief.targetLocations in config/candidate.json). fetch_ats.mjs sorts candidates[] so these come first and reports meta.primaryCount, so agents curating top-down exhaust the primary region before the backup tier. Leave it empty to disable the ordering.",
   "primaryLocationFilters": [
     "zurich",
@@ -217,8 +217,20 @@
     "werkstudent",
     "trainee"
   ],
+  "_LONDON_README": "Which London rows are kept depends on the run's London option (fetch_ats.mjs --london=off|bridge|all). bridge (default) = only employers flagged bridge:true in employer_tiers.json, marked track:'london-bridge'. all = every employer, the rest marked track:'london', and the boards in `londonSources` below are harvested too. londonSources lists employers whose engineering roles are mainly in London, so there is no point fetching them on a Swiss run. Slugs verified live 2026-12-31.",
+  "_HARD_EXCLUDES_README": "hardExcludes = family decisions turned into deterministic rules (Dec 2026). Matching rows move from candidates[] to excluded[] WITH the reason (never silently dropped). permitRequired applies only when config/candidate.json searchBrief.needsSponsorship is true. fixedTerm never applies to tier IO (international organisations hire on limited-duration contracts as standard). maxRequiredYears: rows whose ad asks for MORE than this many years are excluded (0 disables). peopleManagerTitles uses managerTitlePatterns (regex fragments, OR-ed) or the built-in default. Tracked roles (priorVerdict LOGGED) are never excluded.",
+  "hardExcludes": {
+    "enabled": true,
+    "permitRequired": true,
+    "germanOnly": true,
+    "fixedTerm": true,
+    "closedPostings": true,
+    "maxRequiredYears": 12,
+    "peopleManagerTitles": true,
+    "managerTitlePatterns": []
+  },
   "_NEXT_SOURCES": "Re-verified 2026-08-15. WORTH ADDING (reachable, standard adapter): Gunvor (workday gunvor/Gunvor_Careers @ gunvor.wd3.myworkdayjobs.com); Zuhlke (workday zuehlke/Zuhlke-Careers @ zuehlke.wd3.myworkdayjobs.com); Palantir (lever 'palantir', Paris only). NEEDS A NEW ADAPTER: Amina Bank (personio slug 'amina'); Deutsche Boerse/Eurex — NOT successfactors as previously recorded: careers.deutsche-boerse.com is a Nuxt SPA whose data comes from api.my-job-shop.com via Typesense (the page ships a rotating Typesense key), so the /search/?q= path returns 200 with ZERO data-rows; a Typesense adapter is required. REMOVED — DEAD: Pictet (careers.pictet.com no longer resolves in DNS, 2026-08-15; only www.pictet.com resolves). ADDED SINCE: Temenos, Smallpdf, Goldman Sachs (custom 'goldman' adapter against the higher.gs.com Apollo gateway). VERIFIED NOT WORTH ADDING (boards live, zero Swiss/target rows): Man Group, Winton, Flow Traders, Tower Research, HRT 'hrttalentcommunity', XTX 'xtxmarketstechnologies'. STILL UNREACHABLE over plain HTTP: UBS (Brassring), Sygnum (Salesforce, 403), Vontobel (404s), Avaloq (403), Glencore/Partners Group/Mercuria (no ATS marker), Citadel/Two Sigma/Millennium/Balyasny (custom) — these are covered by _MANUAL_CHECKS instead. To find a new employer's ATS: fetch its careers page and grep for greenhouse|lever|ashby|workday|smartrecruiters|personio|recruitee hostnames; for Workday, grep for the full '<tenant>.wdN.myworkdayjobs.com/<Site>' path (the tenant root does NOT redirect).",
-  "_TODO": "BUY-SIDE / PRIVATE-BANK COVERAGE (2026-07 audit found near-zero asset-mgr/PE/commodity/family-office coverage). ADDED this pass (verified live): Squarepoint (GH squarepointcapital, has Geneva/Swiss roles), Point72 (GH point72, Geneva desk), Schonfeld/DRW/Jump (GH, mostly London so location filter drops most — kept for occasional Geneva/Paris/EU roles), Vitol (SmartRecruiters, Geneva eng roles open). HIGHEST-VALUE NEXT (real Swiss eng footprint): commodity traders Glencore (Zug), Trafigura (Workday trafigura.wd3.myworkdayjobs.com — tenant/site TBD), Gunvor/Mercuria (Geneva); Swiss private banks/AM Pictet, Lombard Odier, UBP, EFG (Geneva; custom/Workday tenants TBD), Partners Group (Zug PE). Greenhouse 404s (custom/other ATS, need web-search route): Citadel, Two Sigma, Balyasny, HRT, Verition, Millennium (mlp.com custom), Man Group, Brevan Howard, Marshall Wace. Family offices (LGT, Rothschild, Stonehage Fleming) rarely post publicly — route via web search, not ATS. STILL OPEN: CFM (jobs.cfm.com non-standard), UBS (Brassring partnerid=26059), JPMorgan (Oracle Cloud), Swiss Re (Cloudflare-walled), Zurich Insurance (custom), Avaloq (ATS unknown), Vontobel Workday (tenant unknown). Keep extending from employers/prospective_employers.md.",
+  "_TODO": "2026-12-12 strategy review: coverage is now organised by SPONSORSHIP TIER (dashboard/scripts/employer_tiers.json), not just by sector. Priority for new sources = Tier A/IO employers with a Swiss hub (and their London teams for the bridge track). Still unharvested Tier A: Microsoft, Apple, Meta, Millennium (custom sites — on _MANUAL_CHECKS), Mercuria/Glencore (no ATS marker), Trafigura/Gunvor (Workday tenants were rate-limited — re-test now that politeFetch throttles Workday). Tier C sources are kept for completeness, but their rows route to WARM_INTRO_ONLY. BUY-SIDE / PRIVATE-BANK COVERAGE (2026-07 audit found near-zero asset-mgr/PE/commodity/family-office coverage). ADDED this pass (verified live): Squarepoint (GH squarepointcapital, has Geneva/Swiss roles), Point72 (GH point72, Geneva desk), Schonfeld/DRW/Jump (GH, mostly London so location filter drops most — kept for occasional Geneva/Paris/EU roles), Vitol (SmartRecruiters, Geneva eng roles open). HIGHEST-VALUE NEXT (real Swiss eng footprint): commodity traders Glencore (Zug), Trafigura (Workday trafigura.wd3.myworkdayjobs.com — tenant/site TBD), Gunvor/Mercuria (Geneva); Swiss private banks/AM Pictet, Lombard Odier, UBP, EFG (Geneva; custom/Workday tenants TBD), Partners Group (Zug PE). Greenhouse 404s (custom/other ATS, need web-search route): Citadel, Two Sigma, Balyasny, HRT, Verition, Millennium (mlp.com custom), Man Group, Brevan Howard, Marshall Wace. Family offices (LGT, Rothschild, Stonehage Fleming) rarely post publicly — route via web search, not ATS. STILL OPEN: CFM (jobs.cfm.com non-standard), UBS (Brassring partnerid=26059), JPMorgan (Oracle Cloud), Swiss Re (Cloudflare-walled), Zurich Insurance (custom), Avaloq (ATS unknown), Vontobel Workday (tenant unknown). Keep extending from employers/prospective_employers.md.",
   "sources": [
     {
       "company": "Google",
@@ -228,7 +240,8 @@
         "Zurich, Switzerland",
         "Geneva, Switzerland",
         "Munich, Germany",
-        "Paris, France"
+        "Paris, France",
+        "London, United Kingdom"
       ],
       "queries": [
         "software engineer",
@@ -668,6 +681,69 @@
         "Nyon",
         "Vaud"
       ]
+    },
+    {
+      "company": "Amazon",
+      "category": "Tech / AI",
+      "provider": "amazonjobs",
+      "countries": [
+        "CHE",
+        "GBR",
+        "DEU",
+        "FRA"
+      ],
+      "categories": [
+        "software-development",
+        "solutions-architect"
+      ]
+    },
+    {
+      "company": "Nvidia",
+      "category": "Tech / AI",
+      "provider": "workday",
+      "slug": "nvidia/NVIDIAExternalCareerSite",
+      "host": "nvidia.wd5.myworkdayjobs.com",
+      "queries": [
+        ""
+      ],
+      "facetLocationTerms": [
+        "switzerland",
+        "united kingdom",
+        "germany",
+        "france"
+      ]
+    },
+    {
+      "company": "Salesforce",
+      "category": "Tech / AI",
+      "provider": "workday",
+      "slug": "salesforce/External_Career_Site",
+      "host": "salesforce.wd12.myworkdayjobs.com",
+      "queries": [
+        ""
+      ],
+      "facetLocationTerms": [
+        "switzerland",
+        "united kingdom",
+        "germany",
+        "france"
+      ]
+    },
+    {
+      "company": "Bank for International Settlements",
+      "category": "International Organisations",
+      "provider": "workday",
+      "slug": "bis/External",
+      "host": "bis.wd3.myworkdayjobs.com",
+      "queries": [
+        ""
+      ]
+    },
+    {
+      "company": "CERN",
+      "category": "International Organisations",
+      "provider": "smartrecruiters",
+      "slug": "CERN"
     }
   ],
   "_MANUAL_CHECKS": [
@@ -694,6 +770,42 @@
       "why": "outside the ATS harvest",
       "url": "https://www.cfm.com/careers/",
       "check": "Paris quant/dev roles; verify the posting still exists before changing status."
+    },
+    {
+      "company": "Microsoft",
+      "why": "custom careers site (no public ATS API)",
+      "url": "https://jobs.careers.microsoft.com/global/en/search?lc=Zurich%2C%20Zurich%2C%20Switzerland&l=en_us&pg=1&pgSz=20",
+      "check": "Tier A + London bridge. Zurich (Microsoft AI, GitHub/VS Code) — and London roles in the same orgs as a bridge step."
+    },
+    {
+      "company": "Apple",
+      "why": "custom careers site",
+      "url": "https://jobs.apple.com/en-us/search?location=zurich-ZRH",
+      "check": "Tier A + London bridge. Zurich software/ML roles; check London for bridge roles in teams that also sit in Zurich."
+    },
+    {
+      "company": "Meta",
+      "why": "custom careers site",
+      "url": "https://www.metacareers.com/jobs?offices[0]=Zurich%2C%20Switzerland",
+      "check": "Tier A. Zurich is small (AI research / Reality Labs) — mostly research; London is large (bridge)."
+    },
+    {
+      "company": "UBS (London bridge)",
+      "why": "Brassring — not fetchable",
+      "url": "https://jobs.ubs.com/TGnewUI/Search/home/HomeWithPreLoad?PageType=JobDetails&partnerid=25008&siteid=5012",
+      "check": "Tier B + London bridge: UBS London technology roles in teams with a Zurich footprint are a credible internal-transfer route. Same filled/foreign-req trap as the Zurich check."
+    },
+    {
+      "company": "Mercuria / Glencore / Gunvor / Trafigura",
+      "why": "no reachable ATS API (Workday tenants 429/unknown); jobs.ch covers some Swiss postings",
+      "url": "https://mercuria.com/careers/",
+      "check": "Tier A commodity traders (Geneva/Zug + London). Check Geneva/Baar trading-technology roles and London roles in trading tech. Glencore: https://www.glencore.com/careers ; Trafigura: https://www.trafigura.com/careers/ ; Gunvor: https://gunvor.com/careers/"
+    },
+    {
+      "company": "International organisations (Geneva/Basel)",
+      "why": "separate job portals",
+      "url": "https://www.bis.org/careers/vacancies.htm",
+      "check": "Tier IO — outside the Swiss quota/labour-market test. BIS (Basel) is harvested; also scan WIPO (https://www.wipo.int/jobs/en/), ITU, Global Fund, Gavi, UNICC for senior software/platform roles. Contracts are usually limited-duration: log them, but say so in cons."
     }
   ],
   "consultancyEmployers": [
@@ -733,6 +845,48 @@
     "Rocken",
     "Nemensis"
   ],
+  "londonSources": [
+    {"company": "Monzo", "category": "Crypto / Fintech", "provider": "greenhouse", "slug": "monzo"},
+    {"company": "Stripe", "category": "Crypto / Fintech", "provider": "greenhouse", "slug": "stripe"},
+    {"company": "Wise", "category": "Crypto / Fintech", "provider": "smartrecruiters", "slug": "Wise"},
+    {"company": "Tide", "category": "Crypto / Fintech", "provider": "greenhouse", "slug": "tide"},
+    {"company": "Zopa", "category": "Crypto / Fintech", "provider": "lever", "slug": "zopa"},
+    {"company": "Zilch", "category": "Crypto / Fintech", "provider": "ashby", "slug": "zilch"},
+    {"company": "Airwallex", "category": "Crypto / Fintech", "provider": "ashby", "slug": "airwallex"},
+    {"company": "Robinhood", "category": "Crypto / Fintech", "provider": "greenhouse", "slug": "robinhood"},
+    {"company": "Blockchain.com", "category": "Crypto / Fintech", "provider": "greenhouse", "slug": "blockchain"},
+    {"company": "Wintermute", "category": "Hedge Funds", "provider": "lever", "slug": "wintermute-trading"},
+    {"company": "Jane Street", "category": "Hedge Funds", "provider": "greenhouse", "slug": "janestreet"},
+    {"company": "Man Group", "category": "Hedge Funds", "provider": "greenhouse", "slug": "mangroup"},
+    {"company": "Winton", "category": "Hedge Funds", "provider": "greenhouse", "slug": "winton"},
+    {"company": "Engineers Gate", "category": "Hedge Funds", "provider": "greenhouse", "slug": "engineersgate"},
+    {"company": "Tower Research Capital", "category": "Hedge Funds", "provider": "greenhouse", "slug": "towerresearchcapital"},
+    {"company": "XTX Markets", "category": "Hedge Funds", "provider": "greenhouse", "slug": "xtxmarketstechnologies"},
+    {"company": "Maven Securities", "category": "Hedge Funds", "provider": "greenhouse", "slug": "mavensecuritiesholdingltd"},
+    {"company": "Optiver", "category": "Hedge Funds", "provider": "greenhouse", "slug": "optiverus"},
+    {"company": "ElevenLabs", "category": "Tech / AI", "provider": "ashby", "slug": "elevenlabs"},
+    {"company": "Synthesia", "category": "Tech / AI", "provider": "ashby", "slug": "synthesia"},
+    {"company": "Isomorphic Labs", "category": "Tech / AI", "provider": "greenhouse", "slug": "isomorphiclabs"},
+    {"company": "Faculty", "category": "Tech / AI", "provider": "ashby", "slug": "faculty"},
+    {"company": "Quantexa", "category": "Tech / AI", "provider": "ashby", "slug": "quantexa"},
+    {"company": "Granola", "category": "Tech / AI", "provider": "ashby", "slug": "granola"},
+    {"company": "Attio", "category": "Tech / AI", "provider": "ashby", "slug": "attio"},
+    {"company": "incident.io", "category": "Tech / AI", "provider": "ashby", "slug": "incident"},
+    {"company": "Causaly", "category": "Tech / AI", "provider": "ashby", "slug": "causaly"},
+    {"company": "Encord", "category": "Tech / AI", "provider": "ashby", "slug": "encord"},
+    {"company": "Sierra", "category": "Tech / AI", "provider": "ashby", "slug": "sierra"},
+    {"company": "Decagon", "category": "Tech / AI", "provider": "ashby", "slug": "decagon"},
+    {"company": "Cognition", "category": "Tech / AI", "provider": "ashby", "slug": "cognition"},
+    {"company": "Perplexity", "category": "Tech / AI", "provider": "ashby", "slug": "perplexity"},
+    {"company": "Writer", "category": "Tech / AI", "provider": "ashby", "slug": "writer"},
+    {"company": "Lovable", "category": "Tech / AI", "provider": "ashby", "slug": "lovable"},
+    {"company": "Scale AI", "category": "Tech / AI", "provider": "greenhouse", "slug": "scaleai"},
+    {"company": "Intercom", "category": "Tech / AI", "provider": "greenhouse", "slug": "intercom"},
+    {"company": "Deliveroo", "category": "Tech / AI", "provider": "greenhouse", "slug": "deliveroo"},
+    {"company": "Octopus Energy", "category": "Tech / AI", "provider": "lever", "slug": "octoenergy"},
+    {"company": "Figma", "category": "Tech / AI", "provider": "greenhouse", "slug": "figma"},
+    {"company": "Elastic", "category": "Tech / AI", "provider": "greenhouse", "slug": "elastic"}
+  ],
   "companyAliases": {
     "On AG": "On (On Running)",
     "Bank Julius Bär & Co. AG": "Julius Baer",
@@ -743,6 +897,14 @@
     "SonarSource SA": "SonarSource",
     "Swisscom (Schweiz) AG": "Swisscom",
     "Google Switzerland GmbH": "Google",
-    "Zürcher Kantonalbank und ihre Tochtergesellschaften": "Zürcher Kantonalbank"
+    "Zürcher Kantonalbank und ihre Tochtergesellschaften": "Zürcher Kantonalbank",
+    "MCP (Switzerland) Sàrl": "Millennium",
+    "salesforce.com Sàrl": "Salesforce",
+    "Elca informatique SA": "ELCA",
+    "CERN European Organization for Nuclear Research": "CERN",
+    "Amazon UK Services Ltd.": "Amazon",
+    "Amazon Development Center Germany GmbH": "Amazon",
+    "NVIDIA": "Nvidia",
+    "Bank for International Settlements (BIS)": "Bank for International Settlements"
   }
 }

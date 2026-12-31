@@ -19,3 +19,6 @@ Follow `workflows/memory_protocol.md` when adding or changing memory.
 - Agent operating rules live in `workflows/`.
 - Model-specific wrappers should stay thin and point to shared files.
 - Trackers remain the source of truth for leads and applications.
+
+`memory/archive/` holds the full, uncompressed history (compressed 2026-12-12). Search it when you need an
+employer's past; do not load it at the start of a run. Keep `agent_memory.md` under ~20 KB.

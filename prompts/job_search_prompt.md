@@ -23,17 +23,16 @@ roles are in scope as standard external applications, but follow `currentEmploye
 
 ## Target Employers
 
-Example large employers that typically sponsor non-EU workers (tailor this list to the candidate's
-`searchBrief.targetLocations`; see `employers/prospective_employers.md` for the full list):
+Employers are tiered by how likely they are to sponsor a Swiss permit for a non-EU hire. The tiers live in
+`dashboard/scripts/employer_tiers.json`, and the route rules are in `workflows/search_session.md`. Start with
+the employers that sponsor:
 
-- **Swiss-HQ firms:** UBS, SIX Group, Vontobel, Avaloq, Swissquote, Sygnum, Julius Baer
-- **International banks with Swiss offices:** JPMorgan, Deutsche Bank, Morgan Stanley, Citi
-- **Asset managers / hedge funds:** Citadel, Millennium, Winton, Man Group, Pictet, Partners Group
-- **Commodity trading / prop trading:** Vitol, Glencore, Trafigura, QRT, CFM, Optiver, DRW
-- **Big tech (Zurich offices):** Google, Meta, Microsoft, Amazon
-- **AI companies:** OpenAI, Anthropic, Mistral AI, Cohere, Helsing, Databricks, Datadog
-- **Insurers:** Swiss Re, Zurich Insurance
-- **Other Swiss tech:** On (ONON), Proton, Scandit, SonarSource, Frontify, DeepJudge, 21Shares
+- **Tier A (apply directly):** Google, Microsoft, Apple, Meta, Amazon, Nvidia; Anthropic, OpenAI, Databricks, Datadog, Palantir, Helsing, Mistral, Cohere;
+  QRT, Squarepoint, Millennium, Point72, IMC, Man Group, DRW, Jump, Optiver, CFM; Vitol, Trafigura, Gunvor, Mercuria, Glencore, Cargill
+- **International organisations (outside the quota):** CERN, BIS, WIPO, ITU, WHO, WTO, UN Geneva, Global Fund, Gavi, ICRC
+- **Tier B (referral first):** UBS, Swiss Re, Zurich Insurance, JPMorgan, Morgan Stanley, Citi, Deutsche Bank, BlackRock, Bloomberg, Pictet, Lombard Odier, Proton, SonarSource, Nexthink, Scandit, Celonis
+- **Tier C (warm intro only):** Swiss domestic banks and fintechs (Julius Baer, Vontobel, Avaloq, Swissquote, Sygnum, SIX, ZKB…) and most Swiss startups
+- **London:** by default, roles at `bridge: true` employers (e.g. Google, Microsoft, Anthropic, OpenAI, QRT, Millennium, UBS, Swiss Re), which have a Swiss hub to transfer into later. A run set to all London employers covers every employer there
 
 See `employers/prospective_employers.md` for the full list. Always search beyond it.
 

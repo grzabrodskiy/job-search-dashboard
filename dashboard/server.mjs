@@ -1,9 +1,24 @@
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { readFile, writeFile, rename, mkdir, unlink, stat } from "node:fs/promises";
+import { readFile, writeFile, mkdir, stat } from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildWeeklySummary } from "./lib/weekly.mjs";
+import {
+  buildAliasMap,
+  normalizeCompany,
+  loadEmployerTiers,
+  makeTierResolver,
+  regionOf,
+  routeFor
+} from "./lib/employers.mjs";
+import { refuseReason } from "./lib/guard.mjs";
+import { mergeDashboardEdits } from "./lib/edits.mjs";
+import { generateMarkdown } from "./lib/report.mjs";
+import { locationScopeText } from "./lib/scope.mjs";
+import { readJson, readJsonLenient, writeJsonAtomic, withLock } from "./lib/store.mjs";
+import { normalizeScope, scopeIsEmpty } from "./public/shared.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
@@ -15,6 +30,9 @@ const runLogDir = resolve(root, "reports/agent_runs");
 const atsSourcesPath = resolve(root, "dashboard/scripts/ats_sources.json");
 const candidateConfigPath = resolve(root, "config/candidate.json");
 const candidateExamplePath = resolve(root, "config/candidate.example.json");
+const atsCandidatesPath = resolve(root, "tracking/ats_candidates.json");
+const contactsPath = resolve(root, "tracking/contacts.json");
+const automationPath = resolve(root, "tracking/automation.json");
 const port = Number(process.env.PORT || 3000);
 // Backstop for a hung agent run. Real runs take 8-20 minutes; override with
 // AGENT_TIMEOUT_MIN if a deliberate long run needs more room.
@@ -82,61 +100,7 @@ function applyEnvOverride(config) {
   return { claude, codex };
 }
 async function loadAgentConfig() {
-  return applyEnvOverride(sanitizeAgentConfig(await readJson(agentConfigPath, {})));
-}
-
-// Five base statuses. The agent owns the base `status`; the family ticks
-// userApplied / userRejected; roles auto-archive after 30 idle days.
-const statusLabels = new Map([
-  ["NEW", "New"],
-  ["OPEN", "Open"],
-  ["APPLIED", "Applied"],
-  ["DECLINED", "Declined"],
-  ["ARCHIVED", "Archived"]
-]);
-const linkStatusLabels = new Map([
-  ["VERIFIED", "Apply verified"],
-  ["DIRECT", "Direct posting"],
-  ["SEARCH", "Search page"],
-  ["UNVERIFIED", "Unverified"],
-  ["STALE", "Stale / filled"]
-]);
-const ARCHIVE_AGE_DAYS = 30;
-
-// Age is measured from when the role was added (createdDate), NOT lastUpdate —
-// so a family comment/checkbox edit can't reset the 30-day auto-archive clock or
-// un-archive an already-aged-out role.
-function ageDays(role) {
-  const ref = role.createdDate || role.updatedAt;
-  if (!ref) return 0;
-  const then = new Date(ref).getTime();
-  if (Number.isNaN(then)) return 0;
-  return (Date.now() - then) / 86400000;
-}
-
-// Display status, derived from agent base + family checkboxes + age.
-function computeStatus(role) {
-  if (role.userRejected || role.status === "DECLINED") return "DECLINED";
-  if (role.userApplied || role.status === "APPLIED") return "APPLIED";
-  if (role.status === "ARCHIVED" || ageDays(role) >= ARCHIVE_AGE_DAYS) return "ARCHIVED";
-  return role.status === "NEW" ? "NEW" : "OPEN";
-}
-
-const SWISS_HINTS = ["switzerland", "swiss", "zurich", "zürich", "zug", "geneva", "genève", "geneve", "basel", "bern", "lausanne", "gland", "rüschlikon", "ruschlikon", "lugano", "winterthur", "(ch", " ch)", ", ch"];
-function isSwiss(location = "") {
-  const l = String(location).toLowerCase();
-  return SWISS_HINTS.some((hint) => l.includes(hint));
-}
-
-const priorityWeight = new Map([["HIGH", 3], ["MEDIUM", 2], ["LOW", 1]]);
-// Best-jobs view shows only roles still worth pursuing.
-const activeStatuses = new Set(["NEW", "OPEN"]);
-
-function roleScore(role) {
-  return (priorityWeight.get(role.priority) ?? 1)
-    + (computeStatus(role) === "NEW" ? 1 : 0)
-    + (isSwiss(role.location) ? 2 : 0)
-    + (role.peerReviewed ? 1 : 0);
+  return applyEnvOverride(sanitizeAgentConfig(await readJsonLenient(agentConfigPath, {})));
 }
 
 const contentTypes = new Map([
@@ -146,74 +110,6 @@ const contentTypes = new Map([
   [".json", "application/json; charset=utf-8"],
   [".svg", "image/svg+xml"]
 ]);
-
-function escapeCell(value = "") {
-  return String(value)
-    .replace(/\r?\n/g, "<br>")
-    .replace(/\|/g, "\\|")
-    .trim();
-}
-
-function linkCell(label, url) {
-  if (!url) return "";
-  return `[${escapeCell(label || "Link")}](${url})`;
-}
-
-function statusLabel(value) {
-  return statusLabels.get(value) ?? value ?? "";
-}
-
-function statusCell(role) {
-  const label = statusLabel(computeStatus(role));
-  const note = String(role.statusNote ?? "").trim();
-  if (!note) return label;
-  const upperNote = note.toUpperCase();
-  if (upperNote === label.toUpperCase() || upperNote.startsWith(`${label.toUpperCase()} -`)) return note;
-  return `${label} - ${note}`;
-}
-
-function markdownRow(cells) {
-  return `| ${cells.join(" | ")} |`;
-}
-
-function dateOnly(value) {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toISOString().slice(0, 10);
-}
-
-function currentDateZurich() {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Europe/Zurich",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(new Date());
-}
-
-async function readJson(path, fallback) {
-  try {
-    return JSON.parse(await readFile(path, "utf8"));
-  } catch {
-    return fallback;
-  }
-}
-
-async function writeJsonAtomic(path, value) {
-  await mkdir(dirname(path), { recursive: true });
-  // Unique temp name per write: a shared `${path}.tmp` lets two concurrent writers
-  // interleave their write-then-rename, so one silently overwrites the other or
-  // renames a half-written file into place.
-  const temp = `${path}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  try {
-    await writeFile(temp, JSON.stringify(value, null, 2) + "\n", "utf8");
-    await rename(temp, path);
-  } catch (error) {
-    await unlink(temp).catch(() => {});
-    throw error;
-  }
-}
 
 // Candidate profile + search brief. All PII lives in config/candidate.json (gitignored);
 // a fresh clone with no real file falls back to config/candidate.example.json so the app
@@ -225,120 +121,173 @@ async function loadCandidate() {
   return _candidate;
 }
 
-function isApplication(role) {
-  return computeStatus(role) === "APPLIED";
-}
+// ---- Employer tiers, routes and link health (computed, never stored on roles) ----
 
-function bestJobsSorted(roles) {
-  return roles
-    .filter((role) => activeStatuses.has(computeStatus(role)))
-    .sort((a, b) => roleScore(b) - roleScore(a) || String(b.lastUpdate || "").localeCompare(String(a.lastUpdate || "")));
-}
-
-function roleMarkdownRow(role) {
-  return markdownRow([
-    escapeCell(role.id),
-    escapeCell(role.lastUpdate || role.createdDate),
-    escapeCell(role.company),
-    escapeCell(role.role),
-    escapeCell(role.internalId),
-    escapeCell(role.location),
-    linkCell("Link", role.link),
-    escapeCell(statusCell(role)),
-    role.peerReviewed ? "Yes" : "No",
-    escapeCell(role.priority),
-    escapeCell(linkStatusLabels.get(role.linkStatus) ?? role.linkStatus),
-    escapeCell(role.salaryRange),
-    escapeCell(role.fitRiskSummary || role.nextAction),
-    escapeCell(role.comments)
+let _tierCache = { key: "", resolve: null, config: null };
+async function tierResolver() {
+  const [tiersStat, srcStat] = await Promise.all([
+    stat(resolve(__dirname, "scripts/employer_tiers.json")).catch(() => null),
+    stat(atsSourcesPath).catch(() => null)
   ]);
+  const key = `${tiersStat?.mtimeMs ?? 0}|${srcStat?.mtimeMs ?? 0}`;
+  if (_tierCache.key === key && _tierCache.resolve) return _tierCache;
+  const cfg = await readJsonLenient(atsSourcesPath, {});
+  const aliasMap = buildAliasMap(cfg.companyAliases ?? {});
+  const config = await loadEmployerTiers();
+  _tierCache = { key, resolve: makeTierResolver(config, aliasMap), config, aliasMap };
+  return _tierCache;
 }
 
-function generateMarkdown(data) {
-  const updated = data.meta?.updatedLabel || currentDateZurich();
-  const roles = data.roles ?? [];
-  const header = "| ID | Updated | Company | Role | Internal ID | Location | Link | Status | Peer reviewed | Priority | Link Status | Salary Range | Fit / Next | Comments |\n|----|---------|---------|------|-------------|----------|------|--------|---------------|----------|-------------|--------------|------------|----------|";
-  const emptyRow = "| | | | | | | | | | | | | | |";
-
-  const best = bestJobsSorted(roles).slice(0, 20).map(roleMarkdownRow);
-  const apps = roles.filter(isApplication)
-    .sort((a, b) => String(b.appliedDate || b.lastUpdate || "").localeCompare(String(a.appliedDate || a.lastUpdate || "")))
-    .map(roleMarkdownRow);
-  const all = [...roles]
-    .sort((a, b) => String(b.lastUpdate || "").localeCompare(String(a.lastUpdate || "")))
-    .map(roleMarkdownRow);
-
-  const gmailRows = (data.gmailUpdates ?? []).map((row) =>
-    markdownRow([
-      escapeCell(row.date),
-      escapeCell(row.company),
-      escapeCell(row.roleOrId),
-      escapeCell(row.result),
-      escapeCell(row.trackerUpdate)
-    ])
-  );
-
-  const latest = latestRunSummary(data.runSummaries);
-  const latestRunMd = latest
-    ? `- Date: ${escapeCell(latest.date)}${latest.agent ? ` (${escapeCell(latest.agent)})` : ""}
-- New roles: ${latest.newRoles ?? "—"}; Archived: ${latest.archived ?? "—"}; Removed: ${latest.removed ?? "—"}
-- Emails — applications: ${latest.emails?.applications ?? "—"}; replies: ${latest.emails?.replies ?? "—"}; rejections: ${latest.emails?.rejections ?? "—"}; interviews: ${latest.emails?.interviews ?? "—"}
-- Highlights: ${escapeCell(latest.highlights || "—")}
-- Market state: ${escapeCell(latest.marketNotes || "—")}`
-    : "_No run summary recorded yet._";
-
-  return `# Consolidated Search Results
-
-Last updated: ${updated}
-Canonical source: \`tracking/search_results.json\`. This file is generated from the JSON — do not hand-edit. Each role is one row with a permanent ID (\`R-####\`) and a single shared status.
-
-## Latest Run Summary
-
-${latestRunMd}
-
-## Status Model
-
-Five statuses: \`NEW\` (recently added; stays NEW for 7 days from createdDate, then demoted to OPEN on the next scheduled run), \`OPEN\` (active candidate), \`APPLIED\` (family ticked Applied or recruiter evidence), \`DECLINED\` (rejected by the candidate/family or by the employer), \`ARCHIVED\` (closed, or 30+ days idle). The agent sets the base \`status\`; the family ticks \`userApplied\`/\`userRejected\`; the display status is derived. \`Link Status\`: VERIFIED, DIRECT, SEARCH, UNVERIFIED, STALE. \`Peer reviewed\` means the other model checked it.
-
-## Best Jobs (ranked)
-
-Active roles (NEW/OPEN) by priority + Swiss location + peer-review.
-
-${header}
-${best.length ? best.join("\n") : emptyRow}
-
-## Applications (applied / in pipeline)
-
-${header}
-${apps.length ? apps.join("\n") : emptyRow}
-
-## All Roles
-
-Most recently updated first.
-
-${header}
-${all.length ? all.join("\n") : emptyRow}
-
-## Latest Gmail Status Updates
-
-| Date | Company | Role / ID | Result | Tracker Update |
-|------|---------|-----------|--------|----------------|
-${gmailRows.length ? gmailRows.join("\n") : "| | | | | |"}
-`;
+// Today's harvest says which tracked roles are still live. Parsed once per file change
+// (it is ~2 MB and /api/data is polled every few seconds).
+let _harvestCache = { mtime: -1, index: null };
+async function harvestIndex(aliasMap) {
+  const st = await stat(atsCandidatesPath).catch(() => null);
+  const mtime = st?.mtimeMs ?? 0;
+  if (_harvestCache.mtime === mtime && _harvestCache.index) return _harvestCache.index;
+  const h = await readJsonLenient(atsCandidatesPath, { meta: {}, sourceReport: [], candidates: [] });
+  const bySource = new Map();
+  for (const s of h.sourceReport ?? []) {
+    const key = normalizeCompany(s.company, aliasMap);
+    bySource.set(key, { ok: !s.error, error: s.error || "", provider: s.provider, ids: new Set((s.allInternalIds ?? []).map((x) => String(x).toLowerCase())) });
+  }
+  const links = new Set([...(h.candidates ?? []), ...(h.excluded ?? [])].map((c) => c.link).filter(Boolean));
+  const index = {
+    fetchedAt: h.meta?.fetchedAt || "",
+    bySource,
+    links,
+    meta: {
+      fetchedAt: h.meta?.fetchedAt || "",
+      candidateCount: h.meta?.candidateCount ?? 0,
+      primaryCount: h.meta?.primaryCount ?? 0,
+      bridgeCount: h.meta?.bridgeCount ?? 0,
+      excludedCount: h.meta?.excludedCount ?? 0,
+      excludedByRule: h.meta?.excludedByRule ?? {},
+      sourcesFailed: h.meta?.sourcesFailed ?? (h.sourceReport ?? []).filter((s) => s.error).map((s) => `${s.company}: ${s.error}`)
+    }
+  };
+  _harvestCache = { mtime, index };
+  return index;
 }
 
-// Several runs share a date, so date alone does not identify the newest one: sorting
-// by date is stable, which handed the generated report the FIRST (oldest) summary of
-// the newest date while the dashboard showed the last. Break ties on array position —
-// later index = newer, since summaries are appended. MUST match renderRunSummary() in
-// public/app.js, which ranks the same way.
-function latestRunSummary(runSummaries) {
-  return (runSummaries ?? [])
-    .map((s, i) => ({ s, i }))
-    .sort((a, b) => String(b.s.date || "").localeCompare(String(a.s.date || "")) || b.i - a.i)[0]?.s;
+// LIVE      — the posting's id or link is in today's harvest
+// MISSING   — we harvest this employer directly and the id is gone: likely closed
+// SOURCE_DOWN — we harvest this employer but its source failed today: unknown
+// UNTRACKED — no harvest source for this employer (manual checks only)
+// Only these providers list an employer's WHOLE board, so absence means closed. The
+// others (Workday/Google/Goldman/Amazon queries, SuccessFactors filters) return search
+// results, and a posting outside the query is not evidence of anything.
+const FULL_BOARD_PROVIDERS = new Set(["greenhouse", "lever", "ashby", "smartrecruiters"]);
+// Stored ids are free text ("Lever 4e01…", "SIX ref 7835; URL id 1380295833"), so match
+// on id-shaped tokens from both the id and the link: UUIDs and long digit runs.
+function idTokens(...texts) {
+  const out = new Set();
+  for (const t of texts) {
+    const s = String(t || "").toLowerCase();
+    for (const m of s.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g)) out.add(m[0]);
+    for (const m of s.matchAll(/\d{6,}/g)) out.add(m[0]);
+  }
+  return out;
 }
+function linkHealthFor(role, index, aliasMap) {
+  if (!index) return "UNTRACKED";
+  if (role.link && index.links.has(role.link)) return "LIVE";
+  const src = index.bySource.get(normalizeCompany(role.company, aliasMap));
+  if (!src || src.provider === "jobsch") return "UNTRACKED";
+  if (!src.ok) return "SOURCE_DOWN";
+  const tokens = idTokens(role.internalId, role.link, role.sourceLink);
+  if (!tokens.size) return "UNTRACKED";
+  for (const t of tokens) if (src.ids.has(t)) return "LIVE";
+  return FULL_BOARD_PROVIDERS.has(src.provider) ? "MISSING" : "UNTRACKED";
+}
+
+async function needsSponsorshipFlag() {
+  const c = await loadCandidate();
+  const brief = c.searchBrief ?? {};
+  if (typeof brief.needsSponsorship === "boolean") return brief.needsSponsorship;
+  return /must sponsor|needs? (visa )?sponsorship|no swiss work permit/i.test(String(brief.sponsorship || ""));
+}
+
+async function buildRoleMeta(roles) {
+  const { resolve: resolveTier, aliasMap } = await tierResolver();
+  const index = await harvestIndex(aliasMap);
+  const needsSponsorship = await needsSponsorshipFlag();
+  const out = {};
+  for (const role of roles ?? []) {
+    const t = resolveTier(role.company, { aggregator: /jobs\.ch|jobup\.ch/i.test(String(role.link || "")) });
+    const region = regionOf(role.location);
+    out[role.id] = {
+      tier: t.tier,
+      tierInferred: !t.known,
+      bridge: t.bridge,
+      swissHub: t.swissHub,
+      tierNote: t.note,
+      region,
+      route: routeFor({ tier: t.tier, region, bridge: t.bridge, needsSponsorship }),
+      linkHealth: linkHealthFor(role, index, aliasMap)
+    };
+  }
+  return { roleMeta: out, harvest: index.meta, needsSponsorship };
+}
+
+// ---- Networking contacts (tracking/contacts.json, family-owned) ----
+
+const CONTACT_STATUSES = ["TO_CONTACT", "MESSAGED", "REPLIED", "MEETING", "REFERRED", "DORMANT"];
+const CONTACT_FIELDS = ["name", "company", "title", "relation", "linkedin", "email", "status", "lastContact", "nextStep", "nextDate", "roleIds", "notes"];
+
+async function loadContacts() {
+  return readJson(contactsPath, { meta: { version: 1 }, contacts: [] });
+}
+
+function cleanContact(input, existing = {}) {
+  const out = { ...existing };
+  for (const f of CONTACT_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(input, f)) continue;
+    if (f === "roleIds") {
+      out.roleIds = (Array.isArray(input.roleIds) ? input.roleIds : String(input.roleIds || "").split(/[ ,;]+/))
+        .map((x) => String(x).trim().toUpperCase()).filter((x) => /^R-\d{3,}$/.test(x));
+      continue;
+    }
+    out[f] = String(input[f] ?? "").slice(0, 2000).trim();
+  }
+  if (!CONTACT_STATUSES.includes(out.status)) out.status = "TO_CONTACT";
+  return out;
+}
+
+const upsertContact = (input) => withLock(contactsPath, async () => {
+  const store = await loadContacts();
+  const contacts = store.contacts ?? [];
+  const now = new Date().toISOString();
+  let saved;
+  if (input.id) {
+    const i = contacts.findIndex((c) => c.id === input.id);
+    if (i === -1) throw new Error("Contact not found");
+    saved = { ...cleanContact(input, contacts[i]), id: input.id, updatedAt: now };
+    contacts[i] = saved;
+  } else {
+    if (!String(input.name || "").trim() && !String(input.company || "").trim()) throw new Error("A contact needs a name or a company");
+    const max = contacts.reduce((m, c) => Math.max(m, Number(String(c.id || "").replace(/\D/g, "")) || 0), 0);
+    saved = { ...cleanContact(input), id: `C-${String(max + 1).padStart(4, "0")}`, createdAt: now, updatedAt: now };
+    contacts.push(saved);
+  }
+  store.contacts = contacts;
+  store.meta = { ...(store.meta ?? {}), version: 1, updatedAt: now };
+  await writeJsonAtomic(contactsPath, store);
+  return saved;
+});
+
+const deleteContact = (id) => withLock(contactsPath, async () => {
+  const store = await loadContacts();
+  const before = (store.contacts ?? []).length;
+  store.contacts = (store.contacts ?? []).filter((c) => c.id !== id);
+  if (store.contacts.length === before) throw new Error("Contact not found");
+  store.meta = { ...(store.meta ?? {}), updatedAt: new Date().toISOString() };
+  await writeJsonAtomic(contactsPath, store);
+});
 
 async function loadBundle() {
+  // Read before the data: if a file changes in between, the next poll reloads.
+  const version = await dataVersion();
   const data = await readJson(dataPath, {
     meta: { version: 2, updatedAt: new Date().toISOString(), updatedBy: "dashboard-server", nextId: 1 },
     statusOptions: [],
@@ -358,64 +307,35 @@ async function loadBundle() {
   // Current ATS source list (grouped by industry) so the "Companies searched" view can
   // render even for runs that predate the per-run snapshot.
   const searchedCompanies = await searchedCompaniesByCategory();
-  // Change token for the browser's poll. meta.updatedAt alone is not enough: agents
-  // rewrite roles[] with their own file tools and nothing forces them to touch that
-  // field, so an open dashboard kept showing stale rows (corrected apply links, in one
-  // case) indefinitely. The file's mtime moves whoever the writer is.
-  const dataMtime = await stat(dataPath).then((s) => s.mtimeMs).catch(() => 0);
-  return { data, requests, candidate, searchedCompanies, dataMtime };
+  const { roleMeta, harvest } = await buildRoleMeta(data.roles);
+  const contacts = (await loadContacts()).contacts ?? [];
+  return { version, data, requests, candidate, searchedCompanies, roleMeta, harvest, contacts, automation: await loadAutomation() };
 }
 
-async function saveData(data) {
-  data.meta = {
-    ...(data.meta ?? {}),
-    version: data.meta?.version ?? 2,
-    updatedAt: new Date().toISOString(),
-    updatedBy: "dashboard"
-  };
+// Change token for the browser's poll: the modification times of every file behind the
+// page. A timestamp inside the JSON is not enough, because agents rewrite the files with
+// their own tools and nothing makes them update it.
+async function dataVersion() {
+  const files = [dataPath, requestsPath, contactsPath, atsCandidatesPath, automationPath];
+  return (await Promise.all(files.map((f) => stat(f).then((s) => s.mtimeMs, () => 0)))).join("-");
+}
+
+// Apply the browser's edits to the tracker as it is on disk now, then refresh the report.
+const saveEdits = (incoming) => withLock(dataPath, async () => {
+  const data = mergeDashboardEdits(await readJson(dataPath, { roles: [] }), incoming);
+  data.meta = { version: 2, ...(data.meta ?? {}), updatedAt: new Date().toISOString(), updatedBy: "dashboard" };
   await writeJsonAtomic(dataPath, data);
-  await writeFile(reportPath, generateMarkdown(data), "utf8");
-}
-
-function mergeDashboardEdits(currentData, incomingData) {
-  const merged = JSON.parse(JSON.stringify(currentData ?? {}));
-  const now = new Date().toISOString();
-  const today = dateOnly(now);
-  // The family only edits the two checkboxes and the comment; the agent owns base status.
-  const editableFields = ["userApplied", "userRejected", "comments"];
-
-  const currentRows = Array.isArray(merged.roles) ? merged.roles : [];
-  const incomingRows = Array.isArray(incomingData?.roles) ? incomingData.roles : [];
-  const incomingById = new Map(incomingRows.map((row) => [row.id, row]));
-
-  merged.roles = currentRows.map((row) => {
-    const incoming = incomingById.get(row.id);
-    if (!incoming) return row;
-
-    let changed = false;
-    const next = { ...row };
-    for (const field of editableFields) {
-      if (!Object.prototype.hasOwnProperty.call(incoming, field)) continue;
-      if (incoming[field] !== row[field]) changed = true;
-      next[field] = incoming[field];
-    }
-
-    if (!changed) return row;
-    // Stamp an applied date the first time the family marks the role applied.
-    if (next.userApplied && !next.appliedDate) next.appliedDate = today;
-    return { ...next, lastUpdate: today, updatedAt: now };
-  });
-
-  return merged;
-}
+  const { roleMeta } = await buildRoleMeta(data.roles);
+  await writeFile(reportPath, generateMarkdown(data, roleMeta), "utf8");
+});
 
 // The employers whose ATS feeds the harvest pulls each run, grouped by industry,
 // for the "companies searched" list in the latest-run view. Finance categories first.
 const SEARCH_CATEGORY_ORDER = ["Banks", "Private Banks", "Hedge Funds", "Asset Managers", "Commodity Trading", "Insurance", "Crypto / Fintech", "Tech / AI"];
-async function searchedCompaniesByCategory() {
-  const cfg = await readJson(atsSourcesPath, { sources: [] });
+async function searchedCompaniesByCategory(london) {
+  const cfg = await readJsonLenient(atsSourcesPath, { sources: [] });
   const groups = new Map();
-  for (const s of cfg.sources ?? []) {
+  for (const s of [...(cfg.sources ?? []), ...(london === "all" ? cfg.londonSources ?? [] : [])]) {
     if (!s.company) continue;
     const cat = s.category || "Other";
     if (!groups.has(cat)) groups.set(cat, []);
@@ -438,7 +358,7 @@ function normalizePhases(p) {
   };
 }
 
-async function addRequest(payload) {
+const addRequest = (payload) => withLock(requestsPath, async () => {
   const requests = await readJson(requestsPath, { meta: { version: 1 }, requests: [] });
   const now = new Date().toISOString();
   const request = {
@@ -450,19 +370,16 @@ async function addRequest(payload) {
     title: payload.title ?? "",
     notes: payload.notes ?? "",
     createdBy: "dashboard",
-    parentId: payload.parentId ?? "",
-    step: payload.step ?? null,
-    includeMunichParis: payload.includeMunichParis === true,
-    includeEmployerEurope: payload.includeEmployerEurope === true,
+    ...normalizeScope(payload),
     phases: normalizePhases(payload.phases)
   };
   requests.requests = [request, ...(requests.requests ?? [])];
   requests.meta = { ...(requests.meta ?? {}), updatedAt: now, updatedBy: "dashboard" };
   await writeJsonAtomic(requestsPath, requests);
   return request;
-}
+});
 
-async function updateRequest(requestId, patch) {
+const updateRequest = (requestId, patch) => withLock(requestsPath, async () => {
   const requests = await readJson(requestsPath, { meta: { version: 1 }, requests: [] });
   let updated = null;
   requests.requests = (requests.requests ?? []).map((request) => {
@@ -473,7 +390,7 @@ async function updateRequest(requestId, patch) {
   requests.meta = { ...(requests.meta ?? {}), updatedAt: new Date().toISOString(), updatedBy: "dashboard-runner" };
   await writeJsonAtomic(requestsPath, requests);
   return updated;
-}
+});
 
 function agentForRequest(type) {
   if (type === "CLAUDE_FULL_RUN") return "claude";
@@ -485,25 +402,9 @@ function promptForRequest(request, agent, candidate) {
   const notes = request.notes?.trim() || "(none)";
   const hasNotes = notes !== "(none)";
   const brief = candidate.searchBrief || {};
-  const includeMunichParis = request.includeMunichParis === true;
-  const baseScope = includeMunichParis
-    ? "SWITZERLAND (primary: Zurich > Zug > Geneva > Basel > Bern/Lausanne/Lugano) PLUS Munich and Paris as secondary in-scope locations."
-    : "SWITZERLAND ONLY (Zurich > Zug > Geneva > Basel > Bern/Lausanne/Lugano). Do NOT log Munich, Paris, or ANY other non-Swiss location on this run — skip them entirely, even a strong fit.";
-  // The family's per-run note outranks this scope. Without this carve-out the scope
-  // line and the priority block contradict each other whenever the note names a city
-  // the scope omits (e.g. "a bank in Paris or Frankfurt"), and which one the
-  // model obeys is a coin flip.
-  const scopeException = hasNotes
-    ? " EXCEPTION: the PRIORITY INSTRUCTION at the top of this prompt outranks this scope. If it names a city, country, or region not listed above, that location IS in scope for this run — search it and log qualifying roles normally, and state in the run summary what you found there (including \"nothing qualifying\" when that is the answer). The scope above still governs every location the instruction does not name."
-    : "";
-  // Opt-in widening for the current employer only: the candidate already works there,
-  // so an internal-style move is worth chasing across Europe even though the geography
-  // is far outside the default scope. Every other employer stays bound by baseScope.
-  const employer = candidate.currentEmployer || "the candidate's current employer";
-  const employerEurope = request.includeEmployerEurope === true
-    ? ` ${employer.toUpperCase()} — EUROPE-WIDE THIS RUN: in addition to the scope above, ${employer} roles in ANY European country are IN SCOPE (London, Paris, Frankfurt, Dublin, Amsterdam, Milan, Madrid, Warsaw, Stockholm, Zurich/Geneva, etc.). This widening applies to ${employer} ONLY — every other employer stays bound by the scope above. Apply the same level/role/language/rubric bar, follow the CURRENT EMPLOYER rules stated later in this prompt, and report in the run summary which ${employer} European locations you searched and what you found (including "nothing qualifying").`
-    : "";
-  const locationScope = `${baseScope} Verify the real city on the posting; never infer it.${employerEurope}${scopeException}`;
+  const scope = normalizeScope(request);
+  const locationScope = locationScopeText(scope, { currentEmployer: candidate.currentEmployer, hasNotes });
+  const harvestCommand = `node dashboard/scripts/fetch_ats.mjs --london=${scope.london}`;
   const phases = request.phases || {};
   const doSearch = phases.search !== false;
   const doVerify = phases.verify !== false;
@@ -524,7 +425,7 @@ function promptForRequest(request, agent, candidate) {
   const stepsBanner = `STEPS ENABLED FOR THIS RUN — do ONLY these and skip anything not listed (the family unchecked the rest in the run popup): ${enabledSteps.length ? enabledSteps.join("; ") : "none of the optional steps"}. You must ALWAYS finish with the run-summary step regardless.`;
 
   const discoveryBlock = [
-    "DISCOVERY (find NEW leads for the dashboard). Start from the ATS harvest at tracking/ats_candidates.json: a pre-fetched, NON-bot-blocked list of live postings pulled from employer ATS JSON APIs and the Swiss job boards. Each candidate has company, role, location, internalId, direct link, AND a `description` field with the job-description text (and sometimes `comp`). USE THE description FIELD to score fit, detect the required language, extract pros/cons and the salary, and write fitRiskSummary — you do NOT need to web-fetch the posting when the description is present (this avoids 403s and saves context). A long description keeps its START and its END with the middle replaced by '[… middle of description elided …]' — the end is kept on purpose because required years, language demands and work-authorization notes live there, so read PAST the marker before judging level/language/permit, and never treat the marker itself as a missing requirement. If the harvest is missing or stale (meta.fetchedAt older than today), run `node dashboard/scripts/fetch_ats.mjs` first. \n\nTRIAGE ORDER — THIS IS THE POINT OF THE FILE. Rows are sorted primary-region first, then by `fitScore`, so the developer-first roles are at the TOP and the ops/consultancy volume is at the bottom. Work top-down. `isNew:true` marks a posting that was NOT in the previous harvest (`meta.newCount` counts them) — TRIAGE THOSE FIRST, they are the roles the family has never seen. `priorVerdict` means an agent already decided this exact posting: do NOT re-litigate a REJECTED row unless its title or description has actually changed since `priorDate` — skip it and spend the budget on new rows. That file is the ONLY thing standing between you and re-reading hundreds of rows you already rejected last run. \n\nRECORD YOUR DECISIONS. After triage, write every candidate you REJECTED this run to tracking/candidate_decisions.json, keyed by the row's `key` field: {\"<key>\": {\"verdict\": \"REJECTED\", \"reason\": \"<short reason>\", \"date\": \"YYYY-MM-DD\"}}. Use \"LOGGED\" with the roleId for ones you added to roles[]. MERGE into the existing object, never overwrite it. Skipping this step means the next run repeats your work. \n\n`tags` are deterministic HINTS, not verdicts — developer-first, senior, ops-shaped, consultancy, language-bar (German/French required), german-only (ad written entirely in German), contract (external payroll), weak-language (C++/C#), aggregator. They set the queue order; the rubric still decides. A tag is never on its own a reason to reject — EXCEPT the rubric itself excludes German-only ads: skip any posting written entirely in German unless it explicitly says German is not required (german-only already honors such a statement, but confirm by reading the ad, and apply the same rule to untagged or web-found postings). \n\nAGGREGATOR ROWS (`sourceType:\"aggregator\"`, from jobs.ch/jobup.ch) are the ONLY route to employers whose own ATS we cannot fetch — Pictet, Vontobel, Zurich Insurance and much of the Swiss mid-market. Their `link` is a job-board URL, not an employer career page. This is a deliberate, family-approved exception to the direct-link rule: LOG them anyway, with linkStatus UNVERIFIED and a statusNote saying the employer-site link is unresolved, then upgrade the link when you locate the employer's own posting. Do NOT discard an aggregator row for lacking an employer-site link. \n\nOnly AFTER working the harvest, use a SMALL number of targeted web searches to fill specific gaps. NOTE: WebFetch is frequently 403-blocked by ATS/career sites — when a page is blocked, prefer the ATS JSON API (extend dashboard/scripts/ats_sources.json with the employer's slug and re-run the harvester) rather than giving up on the role.",
+    `DISCOVERY (find NEW leads for the dashboard). Start from the ATS harvest at tracking/ats_candidates.json: a pre-fetched, NON-bot-blocked list of live postings pulled from employer ATS JSON APIs and the Swiss job boards. Each candidate has company, role, location, internalId, direct link, AND a \`description\` field with the job-description text (and sometimes \`comp\`). USE THE description FIELD to score fit, detect the required language, extract pros/cons and the salary, and write fitRiskSummary — you do NOT need to web-fetch the posting when the description is present (this avoids 403s and saves context). A long description keeps its START and its END with the middle replaced by '[… middle of description elided …]' — the end is kept on purpose because required years, language demands and work-authorization notes live there, so read PAST the marker before judging level/language/permit, and never treat the marker itself as a missing requirement. If the harvest is missing or stale (meta.fetchedAt older than today), run \`${harvestCommand}\` first. \n\nTRIAGE ORDER — THIS IS THE POINT OF THE FILE. Rows are sorted primary-region first, then by \`fitScore\`, so the developer-first roles are at the TOP and the ops/consultancy volume is at the bottom. Work top-down. \`isNew:true\` marks a posting that was NOT in the previous harvest (\`meta.newCount\` counts them) — TRIAGE THOSE FIRST, they are the roles the family has never seen. \`priorVerdict\` means an agent already decided this exact posting: do NOT re-litigate a REJECTED row unless its title or description has actually changed since \`priorDate\` — skip it and spend the budget on new rows. That file is the ONLY thing standing between you and re-reading hundreds of rows you already rejected last run. \n\nRECORD YOUR DECISIONS. After triage, write every candidate you REJECTED this run to tracking/candidate_decisions.json, keyed by the row's \`key\` field: {"<key>": {"verdict": "REJECTED", "reason": "<short reason>", "date": "YYYY-MM-DD"}}. Use "LOGGED" with the roleId for ones you added to roles[]. MERGE into the existing object, never overwrite it. Skipping this step means the next run repeats your work. \n\n\`tags\` are deterministic HINTS, not verdicts — developer-first, senior, ops-shaped, consultancy, language-bar (German/French required), german-only (ad written entirely in German), contract (external payroll), weak-language (C++/C#), aggregator. They set the queue order; the rubric still decides. A tag is never on its own a reason to reject — EXCEPT the rubric itself excludes German-only ads: skip any posting written entirely in German unless it explicitly says German is not required (german-only already honors such a statement, but confirm by reading the ad, and apply the same rule to untagged or web-found postings). \n\nAGGREGATOR ROWS (\`sourceType:"aggregator"\`, from jobs.ch/jobup.ch) are the ONLY route to employers whose own ATS we cannot fetch — Pictet, Vontobel, Zurich Insurance and much of the Swiss mid-market. Their \`link\` is a job-board URL, not an employer career page. This is a deliberate, family-approved exception to the direct-link rule: LOG them anyway, with linkStatus UNVERIFIED and a statusNote saying the employer-site link is unresolved, then upgrade the link when you locate the employer's own posting. Do NOT discard an aggregator row for lacking an employer-site link. \n\nOnly AFTER working the harvest, use a SMALL number of targeted web searches to fill specific gaps. NOTE: WebFetch is frequently 403-blocked by ATS/career sites — when a page is blocked, prefer the ATS JSON API (extend dashboard/scripts/ats_sources.json with the employer's slug and re-run the harvester) rather than giving up on the role.`,
     "",
     "CONTEXT BUDGET (hard rule — a previous run CRASHED by running ~69 web searches until it ran out of context). Because the harvest already contains hundreds of real candidates, ad-hoc web searching must be SPARING: aim for at most ~15 web searches this run, and NEVER fetch/paste full page bodies — extract only the few fields you need (title, location, id, link) and discard the rest. If you notice your context growing large, STOP searching immediately and finalize: write what you have to tracking/search_results.json and end cleanly. A COMPLETED run with fewer roles is far better than a crash that loses everything.",
     "",
@@ -541,9 +442,12 @@ function promptForRequest(request, agent, candidate) {
   const commonRules = [
     "FAMILY COMMENTS: treat the comments field on existing roles as standing guidance (e.g. 'Google usually rejects me' => deprioritize, but a clearly different team is still in scope); apply them this pass and distill durable ones into memory/agent_memory.md or memory/improvements.md.",
     "DEDUPE: cross-check every candidate against roles[] by company+role+internalId; never re-add something already present, applied to, or rejected for the same role — update the existing row instead.",
+    "EMPLOYER TIER DECIDES THE ROUTE (cold applications to Swiss domestic employers usually stop at the permit screen). Every harvest row carries `employerTier` (A = sponsors third-country hires routinely, IO = international organisation outside the quota system, B = sponsors selectively, C = rarely sponsors) and `route`. When the candidate needs a Swiss permit: Tier A/IO Swiss roles are the priority and may be HIGH; Tier B roles are at most MEDIUM and nextAction must say 'find a referral or recruiter first'; Tier C roles are LOW unless the posting explicitly offers sponsorship, and nextAction must say 'warm intro only — do not cold-apply'. Never write 'large bank, likely sponsors' — tier is the evidence. If you learn something about an employer's sponsorship (explicit ad text, recruiter reply), update its entry in dashboard/scripts/employer_tiers.json.",
+    "HARD EXCLUSIONS: `excluded[]` in the harvest holds rows a family rule removed (permit-required, german-only, fixed-term, too many required years, people-manager title, ATS-closed), each with `reasons`. Do not log them. Only if you read one and the rule clearly misfired may you log it — and then say so in the run summary's issues[].",
+    "STATUS NOTES ARE FOR HUMANS: statusNote is ONE or TWO plain sentences (max ~300 characters) on the current state and the next step. No run ids, no 'Found-by', no review-protocol labels, no history log. If something needs a longer record, put it in memory/agent_memory.md.",
     `RUBRIC (summary; full version in workflows/search_session.md): Level ${brief.levelFilter || "Senior/Lead/Staff/Principal/EM/VP"}. Developer-first hands-on engineering, OR applied LLM/agentic product/platform work. EXCLUDE DevOps/SRE/infra/MLOps/model-serving (K8s ops, Terraform/Ansible IaC, observability/on-call, vLLM/Triton/KServe serving). LANGUAGE: the candidate is strong in ${brief.strongLanguages || "the languages in config/candidate.json"}; exclude/downgrade roles demanding ${brief.weakLanguages || "a non-core language"} at hard senior depth with no ramp-up. LOCATION: obey the LOCATION SCOPE FOR THIS RUN stated near the top of this prompt exactly — do not deviate from it. SPONSORSHIP: ${brief.sponsorship || "confirm the employer sponsors if a permit is needed"}.`,
     `CURRENT EMPLOYER (${candidate.currentEmployer || "the candidate's current employer"}): ${candidate.currentEmployerExclusion || "Roles at the current employer in scope locations are fine as standard external applications; do not use its internal mobility platform and do not surface the candidate's own current role or team."}`,
-    "For each new/updated role set company, role, internalId, location, link, status, statusNote, priority, linkStatus (VERIFIED/DIRECT/SEARCH/UNVERIFIED/STALE), salaryRange, pros, cons, fitRiskSummary, nextAction. ALWAYS provide salaryRange — a concrete comp range in local currency (CHF/EUR); if the posting does not state one, give a market estimate for the role+level+location and append ' (est.)'. pros = ARRAY of 3-6 short concrete strengths/match points for the candidate; cons = ARRAY of gaps/risks/concerns (e.g. 'C++ primary', 'startup — sponsorship unclear', 'under-levels a VP'). Keep fitRiskSummary as a one-line headline verdict. New finds get status NEW with id from meta.nextId (increment it)."
+    "For each new/updated role set company, role, internalId, location, link, status, statusNote, priority, linkStatus (VERIFIED/DIRECT/SEARCH/UNVERIFIED/STALE), salaryRange, pros, cons, fitRiskSummary, nextAction. ALWAYS provide salaryRange — a concrete comp range in local currency (CHF/EUR/GBP); if the posting does not state one, give a market estimate for the role+level+location and append ' (est.)'. pros = ARRAY of 3-6 short concrete strengths/match points for the candidate; cons = ARRAY of gaps/risks/concerns (e.g. 'C++ primary', 'startup — sponsorship unclear', 'under-levels a VP'). Keep fitRiskSummary as a one-line headline verdict. New finds get status NEW with id from meta.nextId (increment it)."
   ].join("\n");
 
   const inbox = candidate.monitoredInbox || "the monitored inbox in config/candidate.json";
@@ -552,10 +456,10 @@ function promptForRequest(request, agent, candidate) {
     // structurally cannot hold the job mail, then reported the same finding. Check the
     // binding FIRST and bail cheaply, so the budget goes to discovery instead.
     `EMAIL STATUS UPDATE. PREFLIGHT FIRST — do this before any other email work: the monitored inbox is ${inbox}. Run one search whose results expose the recipient address and confirm the connected mailbox IS ${inbox}. If the connector is bound to a DIFFERENT account, STOP the email step immediately: make no status changes, do not keep searching for job mail that cannot be there, and record in the run summary's issues[] the exact bound address, the expected address, and that this is an account-binding problem needing a human to either connect ${inbox} or forward its mail to the bound account. Then spend the remaining budget on discovery/verification instead. Do NOT report a clean email step when the mailbox was wrong.`,
-    "If the binding is correct: update roles from recruiter replies, mapping each reply to the correct role by its permanent R-#### id and exact internalId/date. On confirmed application receipt/interview/offer set base status APPLIED; on confirmed employer rejection set base status DECLINED (statusNote: rejected by employer). Set these ONLY from real evidence; they lock the family's Applied/Reject checkbox. Never set base DECLINED for a family 'not interested' decision. If Gmail access is unavailable at all, note that in the log and do not guess."
+    "If the binding is correct: update roles from recruiter replies, mapping each reply to the correct role by its permanent R-#### id and exact internalId/date. On confirmed application receipt/interview/offer set base status APPLIED; on confirmed employer rejection set base status DECLINED (statusNote: rejected by employer). ALSO record how far the process got in the role's `stage` field — one of SCREEN (recruiter/phone screen), ASSESSMENT (coding test / online assessment), INTERVIEW, FINAL, OFFER — from real evidence only; never lower a stage the family set. The dashboard's Pipeline view measures conversion from these. Set these ONLY from real evidence; they lock the family's Applied/Reject checkbox. Never set base DECLINED for a family 'not interested' decision. If Gmail access is unavailable at all, note that in the log and do not guess."
   ].join("\n");
   const selfReview = "SELF-REVIEW your OWN new finds critically — this is a SOLO run, there is no second model, so be your own harshest critic: try to DISQUALIFY weak fits and dead links, re-check level/location/skills/sponsorship and link liveness, and set status DECLINED or ARCHIVED with a clear reason where warranted. Do NOT set peerReviewed=true (that flag means the OTHER model reviewed it; a solo run cannot earn it).";
-  const runSummary = "FINALLY, push ONE run-summary object to the END of the runSummaries[] array in tracking/search_results.json (use push / spread [...existing, newEntry] — do NOT prepend or insert at the start) describing THIS run HOLISTICALLY (the dashboard renders it as four sections: What changed / Issues / Market / Suggestions): {date (YYYY-MM-DD), agent, requestId, newRoles, archived, removed, prioritiesShifted (count of roles whose priority you changed this run), emails:{applications,replies,rejections,interviews}, changes (ARRAY of short human-readable bullets of what MATERIALLY changed — e.g. 'Added 4 Zurich roles (Google, Mistral, On)', 'Raised QRT R-0042 to HIGH', 'Archived 2 filled CFM roles', 'Declined Citi — employer rejection'), issues (ARRAY of problems hit this run — e.g. 'Could not read UBS jobs: Brassring bot-blocked', 'Swiss Re behind Cloudflare'; [] if none), marketNotes (short text: overall Swiss/target-market state — demand, who is hiring, gaps), highlights (short text: the strongest new roles/actions), suggestions (ARRAY of concrete ideas to improve the PROCESS or the SEARCH — e.g. \"Add employer X's ATS slug to ats_sources.json\", 'Loosen the language filter for adjacent-language roles', 'Set a job alert for a key employer to the monitored inbox')}. Use real counts; use 0 or [] when nothing applies; keep each array concise (<=6 items).";
+  const runSummary = "FINALLY, push ONE run-summary object to the END of the runSummaries[] array in tracking/search_results.json (use push / spread [...existing, newEntry] — do NOT prepend or insert at the start) describing THIS run HOLISTICALLY (the dashboard renders it as four sections: What changed / Issues / Market / Suggestions): {date (YYYY-MM-DD), agent, requestId, newRoles, archived, removed, prioritiesShifted (count of roles whose priority you changed this run), emails:{applications,replies,rejections,interviews}, changes (ARRAY of short human-readable bullets of what MATERIALLY changed — e.g. 'Added 4 Zurich roles (Google, Mistral, On)', 'Raised QRT R-0042 to HIGH', 'Archived 2 filled CFM roles', 'Declined Citi — employer rejection'), issues (ARRAY of problems hit this run — e.g. 'Could not read UBS jobs: Brassring bot-blocked', 'Swiss Re behind Cloudflare'; [] if none), marketNotes (short text: overall state of the markets searched — demand, who is hiring, gaps), highlights (short text: the strongest new roles/actions), suggestions (ARRAY of concrete ideas to improve the PROCESS or the SEARCH — e.g. \"Add employer X's ATS slug to ats_sources.json\", 'Loosen the language filter for adjacent-language roles', 'Set a job alert for a key employer to the monitored inbox')}. Use real counts; use 0 or [] when nothing applies; keep each array concise (<=6 items).";
 
   const taskParts = [intro, "", scopeLine, "", stepsBanner, ""];
   if (doSearch) taskParts.push(discoveryBlock, "");
@@ -748,11 +652,6 @@ async function startRequestProcess(request) {
   return { running: running ?? request, completion };
 }
 
-async function runRequest(request) {
-  const { running } = await startRequestProcess(request);
-  return running;
-}
-
 async function runRequestAndWait(request) {
   const { completion } = await startRequestProcess(request);
   return completion;
@@ -762,13 +661,13 @@ async function runRequestAndWait(request) {
 // HTTP against employer ATS JSON APIs (not bot-blocked like WebFetch), so the search
 // agents start from a list of real, live postings instead of fighting 403 pages.
 // Non-fatal: if it fails the agents can still run the harvester themselves.
-async function runHarvester(parentId) {
+async function runHarvester(parentId, london) {
   await mkdir(runLogDir, { recursive: true });
   const logPath = resolve(runLogDir, `${parentId}-harvest.log`);
   const log = createWriteStream(logPath, { flags: "a" });
   log.write(`ATS harvest started: ${new Date().toISOString()}\n`);
   return new Promise((resolveHarvest) => {
-    const child = spawn(process.execPath, [resolve(__dirname, "scripts/fetch_ats.mjs")], {
+    const child = spawn(process.execPath, [resolve(__dirname, "scripts/fetch_ats.mjs"), `--london=${london}`], {
       cwd: root,
       env: { ...process.env, FORCE_COLOR: "0" },
       stdio: ["ignore", "pipe", "pipe"]
@@ -845,11 +744,6 @@ async function serveRequestLog(req, res) {
   });
   stream.on("open", () => res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }));
   stream.pipe(res);
-}
-
-async function findRequest(requestId) {
-  const requests = await readJson(requestsPath, { requests: [] });
-  return (requests.requests ?? []).find((item) => item.id === requestId);
 }
 
 // ---- Cover-letter generation ----
@@ -956,7 +850,7 @@ async function fetchLiveJobDescription(url) {
 
 // Best available job description: prefer the harvested copy; otherwise fetch the live posting.
 async function findJobDescription(role) {
-  const bundle = await readJson(resolve(root, "tracking/ats_candidates.json"), { candidates: [] });
+  const bundle = await readJsonLenient(atsCandidatesPath, { candidates: [] });
   const cands = bundle.candidates ?? [];
   const byLink = role.link && cands.find((c) => c.link === role.link);
   const byId = role.internalId && cands.find((c) => String(c.internalId) === String(role.internalId));
@@ -970,6 +864,45 @@ async function findJobDescription(role) {
     if (live && live.length >= 200) return { text: live, source: "live" };
   }
   return { text: harvested, source: harvested ? "harvest" : "" };
+}
+
+// Short networking messages for one role: the warm route which often matters
+// more than the application itself for a candidate who needs a permit.
+function buildOutreachPrompt(role, jd, notes, candidate, { meta, contacts }) {
+  const region = meta?.region || "OTHER";
+  const auth = candidate.workAuthorization || candidate.searchBrief?.sponsorship || "";
+  const named = (contacts ?? []).filter((c) => c.name);
+  const lines = [
+    "You are drafting short, real networking messages for the candidate below, about ONE specific role. Output ONLY the messages, each under its label, ready to paste. No preamble, no commentary.",
+    "",
+    `CANDIDATE: ${candidate.profile}`,
+    auth ? `WORK AUTHORISATION (state accurately, never overclaim): ${auth}` : "",
+    "",
+    `ROLE: ${role.company} — ${role.role}${role.location ? ` (${role.location})` : ""}. Link: ${bestPostingUrl(role) || role.link || "n/a"}`,
+    meta?.swissHub ? `EMPLOYER'S SWISS HUB: ${meta.swissHub}` : "",
+    "",
+    "JOB DESCRIPTION (pick the ONE or TWO things that matter most to this team):",
+    jd ? jd.slice(0, 6000) : "(not available — rely on title and company)",
+    "",
+    named.length
+      ? `KNOWN CONTACTS AT THIS COMPANY (address message A to the first one, using their relation to the candidate): ${named.map((c) => `${c.name}${c.title ? `, ${c.title}` : ""}${c.relation ? ` (relation: ${c.relation})` : ""}`).join("; ")}`
+      : "NO KNOWN CONTACT at this company: write message A for a second-degree connection or alumnus (ex-colleague / university alumni), with [Name] as a placeholder.",
+    "",
+    "WRITE THREE MESSAGES:",
+    "A) REFERRAL ASK (LinkedIn message or email, max 900 characters): ask whether they would be willing to refer the candidate or point to the hiring manager. One concrete reason the candidate fits THIS team. Make it easy to say yes (offer to send CV + a two-line blurb they can forward).",
+    "B) HIRING-MANAGER CONNECTION NOTE (LinkedIn connection note, STRICT max 300 characters including spaces): one specific hook about their team's work + the candidate's most relevant credential.",
+    "C) RECRUITER EMAIL (subject line + max 1,200 characters): role, 2-3 strongest matching facts with numbers, availability, and a one-line work-authorisation statement.",
+    "",
+    region === "CH"
+      ? "SWITZERLAND ROLE: in B and C mention the relocation to Switzerland and the work-authorisation line once, calmly, as a solved logistics point (take the wording from WORK AUTHORISATION above). Do not apologise for it."
+      : region === "LONDON"
+      ? "LONDON ROLE: no Swiss permit is involved. Do NOT mention any plan to move to Switzerland — this is a London application. State the right to work in the UK only if WORK AUTHORISATION above supports it."
+      : "EU ROLE: mention relocation briefly; take the work-authorisation wording from WORK AUTHORISATION above.",
+    "",
+    "STYLE: plain, specific, human, slightly understated. No 'I hope this finds you well', no 'passionate', 'excited', 'leverage', 'spearhead', no em dashes or en dashes. Use real numbers from the profile only — never invent facts.",
+    notes && notes.trim() ? `\nEXTRA INSTRUCTIONS FROM THE FAMILY: ${notes.trim()}` : ""
+  ];
+  return lines.filter((l) => l !== "").join("\n");
 }
 
 function buildCoverLetterPrompt(role, jd, questions, paragraphs, notes, candidate) {
@@ -1019,6 +952,8 @@ function buildCoverLetterPrompt(role, jd, questions, paragraphs, notes, candidat
     "",
     "DO NOT SOUND AI-GENERATED. Write like a thoughtful human, not a language model. Specifically: NEVER use the words/phrases 'delve', 'leverage', 'tapestry', 'testament', 'realm', 'landscape', 'pivotal', 'underscore', 'showcase', 'spearhead', 'passionate about', 'excited to', 'thrilled', 'I am confident that', 'in today's fast-paced world', 'cutting-edge', 'game-changer', 'seamless', 'robust', 'dynamic'. Avoid the 'not only X but also Y' construction, the rule-of-three list everywhere, NEVER use em dashes (—) or en dashes (–) anywhere in the text; replace them with a comma, colon, semicolon, or parentheses. Vary sentence length, use plain direct verbs, and let concrete specifics (systems, numbers, decisions) carry the writing instead of adjectives. It should read like the candidate wrote it themselves in a focused 20 minutes — natural, slightly understated, and human."
   );
+  const auth = candidate.workAuthorization || "";
+  if (auth) lines.push("", `WORK AUTHORISATION / RELOCATION (mention once, accurately, as a solved logistics point — never overclaim; for a London role do not mention Switzerland): ${auth}`);
   if (notes && notes.trim()) lines.push("", `EXTRA INSTRUCTIONS FROM THE FAMILY: ${notes.trim()}`);
   return lines.join("\n");
 }
@@ -1172,6 +1107,11 @@ async function buildRunHealth(limit = 4) {
 
 const server = createServer(async (req, res) => {
   try {
+    const refused = refuseReason(req);
+    if (refused) {
+      sendJson(res, 403, { ok: false, error: refused });
+      return;
+    }
     const url = new URL(req.url, `http://${req.headers.host}`);
     if (req.method === "GET" && url.pathname === "/api/data") {
       sendJson(res, 200, await loadBundle());
@@ -1181,31 +1121,42 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, { runs: await buildRunHealth() });
       return;
     }
-    if (req.method === "GET" && url.pathname === "/api/requests") {
-      sendJson(res, 200, await readJson(requestsPath, { meta: { version: 1 }, requests: [] }));
+    if (req.method === "GET" && url.pathname === "/api/version") {
+      sendJson(res, 200, { version: await dataVersion() });
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/request-log") {
       await serveRequestLog(req, res);
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/save") {
-      const payload = await readBody(req);
-      const currentData = await readJson(dataPath, payload.data ?? {});
-      const mergedData = mergeDashboardEdits(currentData, payload.data ?? {});
-      await saveData(mergedData);
-      sendJson(res, 200, { ok: true, updatedAt: mergedData.meta.updatedAt });
+    if (req.method === "POST" && url.pathname === "/api/automation/weekly-preview") {
+      const email = await buildWeeklyEmail();
+      sendJson(res, 200, { ok: true, ...email });
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/request") {
+    if (req.method === "POST" && url.pathname === "/api/automation/weekly-send") {
+      try { sendJson(res, 200, { ok: true, ...(await runWeekly({ force: true })) }); }
+      catch (error) { sendJson(res, 500, { ok: false, error: error.message }); }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/contacts") {
       const payload = await readBody(req);
-      const request = await addRequest(payload);
-      if (payload.runNow) {
-        const running = await runRequest(request);
-        sendJson(res, 200, { ok: true, request: running });
-        return;
+      try {
+        if (payload.action === "delete") {
+          await deleteContact(String(payload.id || ""));
+          sendJson(res, 200, { ok: true });
+        } else {
+          const contact = await upsertContact(payload.contact ?? {});
+          sendJson(res, 200, { ok: true, contact });
+        }
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: error.message });
       }
-      sendJson(res, 200, { ok: true, request });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/save") {
+      await saveEdits(await readBody(req));
+      sendJson(res, 200, { ok: true });
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/run-agent") {
@@ -1215,53 +1166,32 @@ const server = createServer(async (req, res) => {
         sendJson(res, 400, { ok: false, error: "agent must be 'claude' or 'codex'" });
         return;
       }
-      const type = agent === "claude" ? "CLAUDE_FULL_RUN" : "CODEX_FULL_RUN";
-      // The run popup carries the model/effort choice. Persist it as this agent's
-      // config (preserving the other agent) so the spawn — which reads
-      // agent_config.json — uses it, and it becomes the new default next time.
-      if (payload.model || payload.effort) {
-        const current = sanitizeAgentConfig(await readJson(agentConfigPath, {}));
-        const merged = sanitizeAgentConfig({
-          ...current,
-          [agent]: {
-            model: payload.model ?? current[agent].model,
-            effort: payload.effort ?? current[agent].effort
-          }
-        });
-        await writeJsonAtomic(agentConfigPath, { meta: { version: 1, updatedAt: new Date().toISOString() }, ...merged });
+      if (scopeIsEmpty(normalizeScope(payload))) {
+        sendJson(res, 400, { ok: false, error: "Choose at least one place to search" });
+        return;
       }
-      const request = await addRequest({
-        type,
-        assignedTo: agent,
-        title: `Run ${agent} (solo full run)`,
-        notes: payload.notes ?? "",
-        includeMunichParis: payload.includeMunichParis === true,
-        includeEmployerEurope: payload.includeEmployerEurope === true,
-        phases: payload.phases
+      // Two copies of one agent would both take ids from meta.nextId and overwrite each
+      // other's roles. Locked so a double click cannot pass the check twice.
+      const running = await withLock(`run:${agent}`, async () => {
+        if (await runInProgress(agent)) return null;
+        // The run dialog carries the model/effort choice. Persist it as this agent's config
+        // (preserving the other agent): the spawn reads agent_config.json, and the choice
+        // becomes the default next time.
+        if (payload.model !== undefined || payload.effort) {
+          const current = sanitizeAgentConfig(await readJsonLenient(agentConfigPath, {}));
+          const merged = sanitizeAgentConfig({
+            ...current,
+            [agent]: { model: payload.model ?? current[agent].model, effort: payload.effort ?? current[agent].effort }
+          });
+          await writeJsonAtomic(agentConfigPath, { meta: { version: 1, updatedAt: new Date().toISOString() }, ...merged });
+        }
+        return startSoloRun({ agent, notes: payload.notes ?? "", scope: normalizeScope(payload), phases: payload.phases });
       });
-      // Mark RUNNING right away: the ATS harvest takes ~30-40s before the agent
-      // spawns, and we don't want the row to sit OPEN (which shows a manual "Run"
-      // button and makes it look idle / lets it be double-triggered).
-      const running = await updateRequest(request.id, {
-        status: "RUNNING",
-        assignedTo: agent,
-        startedAt: new Date().toISOString(),
-        currentStep: "harvest",
-        searchedCompanies: await searchedCompaniesByCategory()
-      });
-      // Decoupled solo run: refresh the ATS harvest, then run the one agent.
-      // A single process — one agent's crash/quota never affects the other button.
-      (async () => {
-        await runHarvester(request.id);
-        await runRequestAndWait(request);
-      })().catch(async (error) => {
-        await updateRequest(request.id, {
-          status: "FAILED",
-          finishedAt: new Date().toISOString(),
-          error: error.message
-        });
-      });
-      sendJson(res, 200, { ok: true, request: running ?? request });
+      if (!running) {
+        sendJson(res, 409, { ok: false, error: `${agent === "claude" ? "Claude" : "Codex"} is already running` });
+        return;
+      }
+      sendJson(res, 200, { ok: true, request: running });
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/cover-letter") {
@@ -1275,7 +1205,16 @@ const server = createServer(async (req, res) => {
       try {
         const jd = await findJobDescription(role);
         const candidate = await loadCandidate();
-        const prompt = buildCoverLetterPrompt(role, jd.text, payload.questions, payload.paragraphs, payload.notes, candidate);
+        let prompt;
+        if (payload.kind === "outreach") {
+          const { roleMeta } = await buildRoleMeta([role]);
+          const { aliasMap } = await tierResolver();
+          const key = normalizeCompany(role.company, aliasMap);
+          const contacts = ((await loadContacts()).contacts ?? []).filter((c) => normalizeCompany(c.company, aliasMap) === key);
+          prompt = buildOutreachPrompt(role, jd.text, payload.notes, candidate, { meta: roleMeta[role.id], contacts });
+        } else {
+          prompt = buildCoverLetterPrompt(role, jd.text, payload.questions, payload.paragraphs, payload.notes, candidate);
+        }
         const text = await runClaudeCapture(prompt);
         // Not saved automatically — the user reviews/edits, then saves explicitly
         // via the Save button (POST /api/cover-letter/save).
@@ -1293,7 +1232,7 @@ const server = createServer(async (req, res) => {
         return;
       }
       try {
-        const prefix = payload.kind === "questions" ? "answers" : "cover_letter";
+        const prefix = payload.kind === "questions" ? "answers" : payload.kind === "outreach" ? "outreach" : "cover_letter";
         const filename = `${prefix}_${slugify(payload.company)}_${slugify(payload.role)}.md`;
         await mkdir(resolve(root, "cover_letters"), { recursive: true });
         await writeFile(resolve(root, `cover_letters/${filename}`), text + "\n", "utf8");
@@ -1325,27 +1264,6 @@ const server = createServer(async (req, res) => {
       }
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/run-request") {
-      const payload = await readBody(req);
-      const request = await findRequest(payload.id);
-      if (!request) {
-        sendJson(res, 404, { ok: false, error: "Request not found" });
-        return;
-      }
-      if (request.status === "RUNNING") {
-        sendJson(res, 409, { ok: false, error: "Request is already running" });
-        return;
-      }
-      const running = await runRequest(request);
-      sendJson(res, 200, { ok: true, request: running });
-      return;
-    }
-    if (req.method === "POST" && url.pathname === "/api/regenerate-markdown") {
-      const data = await readJson(dataPath, {});
-      await writeFile(reportPath, generateMarkdown(data), "utf8");
-      sendJson(res, 200, { ok: true });
-      return;
-    }
     if (req.method === "GET" && url.pathname === "/api/agent-config") {
       sendJson(res, 200, {
         ok: true,
@@ -1365,21 +1283,190 @@ const server = createServer(async (req, res) => {
       });
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/agent-config") {
-      const payload = await readBody(req);
-      const config = sanitizeAgentConfig(payload);
-      await writeJsonAtomic(agentConfigPath, {
-        meta: { version: 1, updatedAt: new Date().toISOString() },
-        ...config
-      });
-      sendJson(res, 200, { ok: true, config });
-      return;
-    }
     serveStatic(req, res);
   } catch (error) {
     sendJson(res, 500, { ok: false, error: error.message });
   }
 });
+
+// One solo pipeline run (harvest, then one agent). Shared by the Run buttons and the
+// automatic daily schedule. Resolves once the run has STARTED; the run continues.
+async function startSoloRun({ agent, notes = "", scope, phases, automatic = false }) {
+  const type = agent === "claude" ? "CLAUDE_FULL_RUN" : "CODEX_FULL_RUN";
+  const request = await addRequest({
+    type,
+    assignedTo: agent,
+    title: automatic ? `Automatic daily run (${agent})` : `Run ${agent} (solo full run)`,
+    notes,
+    ...normalizeScope(scope),
+    phases
+  });
+  // Mark RUNNING right away: the ATS harvest takes ~30-40s before the agent spawns,
+  // and an OPEN row would show a manual "Run" button and invite a double trigger.
+  const running = await updateRequest(request.id, {
+    status: "RUNNING",
+    assignedTo: agent,
+    automatic,
+    startedAt: new Date().toISOString(),
+    currentStep: "harvest",
+    searchedCompanies: await searchedCompaniesByCategory(request.london)
+  });
+  (async () => {
+    await runHarvester(request.id, request.london);
+    await runRequestAndWait(request);
+  })().catch(async (error) => {
+    await updateRequest(request.id, { status: "FAILED", finishedAt: new Date().toISOString(), error: error.message });
+  });
+  return running ?? request;
+}
+
+// ---- Automation: daily run + weekly email (tracking/automation.json) ----
+// The server checks once a minute. Because it checks "has today's run happened yet?"
+// rather than waiting for an exact time, a Mac that was asleep at 07:00 catches up as
+// soon as it wakes. State lives in the same file so a restart never double-runs.
+const weeklyDir = resolve(root, "reports/weekly");
+const AUTOMATION_DEFAULTS = {
+  enabled: false,
+  dailyTime: "07:00",
+  dailyAgent: "codex",
+  dailyLondon: "bridge",   // "off" | "bridge" (Swiss-linked employers) | "all"
+  weeklyDay: 5,            // Friday (0 = Sunday)
+  weeklyTime: "09:00",     // after the daily run has had time to finish
+  weeklyAgent: "claude",   // sends the email through its Gmail connector
+  weeklyEmailTo: "",
+  dashboardUrl: `http://127.0.0.1:${port}/`,
+  state: {}
+};
+let automationBusy = false;
+
+async function loadAutomation() {
+  const cfg = await readJson(automationPath, {});
+  return { ...AUTOMATION_DEFAULTS, ...cfg, state: { ...(cfg.state ?? {}) } };
+}
+const saveAutomationState = (patch) => withLock(automationPath, async () => {
+  const cfg = await readJson(automationPath, { ...AUTOMATION_DEFAULTS });
+  cfg.state = { ...(cfg.state ?? {}), ...patch };
+  await writeJsonAtomic(automationPath, cfg);
+});
+const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const minutesOf = (hhmm) => { const [h, m] = String(hhmm || "0:0").split(":").map(Number); return (h || 0) * 60 + (m || 0); };
+// The most recent scheduled moment at or before `now`: today at hh:mm for the daily
+// run, or the last <weekday> at hh:mm for the weekly email. A job is due when it has
+// not run since that moment, which also makes a sleeping Mac catch up when it wakes.
+function lastOccurrence(now, hhmm, weekday = null) {
+  const t = new Date(now);
+  t.setHours(Math.floor(minutesOf(hhmm) / 60), minutesOf(hhmm) % 60, 0, 0);
+  if (weekday === null) { if (t > now) t.setDate(t.getDate() - 1); return t; }
+  t.setDate(t.getDate() - ((t.getDay() - weekday + 7) % 7));
+  if (t > now) t.setDate(t.getDate() - 7);
+  return t;
+}
+const ranSince = (iso, moment) => Boolean(iso) && new Date(iso) >= moment;
+
+async function runInProgress(agent = "") {
+  const reqs = await readJson(requestsPath, { requests: [] });
+  return (reqs.requests ?? []).some((r) => r.status === "RUNNING" && (!agent || r.assignedTo === agent));
+}
+
+async function buildWeeklyEmail() {
+  const data = await readJson(dataPath, { roles: [] });
+  const { roleMeta, harvest } = await buildRoleMeta(data.roles);
+  const reqs = await readJson(requestsPath, { requests: [] });
+  const candidate = await loadCandidate();
+  const cfg = await loadAutomation();
+  return buildWeeklySummary({
+    roles: data.roles ?? [],
+    roleMeta,
+    contacts: (await loadContacts()).contacts ?? [],
+    requests: reqs.requests ?? [],
+    harvest,
+    displayName: candidate.displayName || "",
+    dashboardUrl: cfg.dashboardUrl
+  });
+}
+
+// Claude delivers the pre-written email through its Gmail connector. It is told to
+// send the text verbatim, and only the send tool is allowed.
+async function sendWeeklyEmail({ to, subject, text }) {
+  const prompt = [
+    "Send exactly one email with the Gmail send-message tool, then reply with the single word SENT (or ERROR: <reason> if it fails).",
+    "Do not change, summarise or add to the subject or body. Send it as plain text.",
+    `To: ${to}`,
+    `Subject: ${subject}`,
+    "Body (between the markers, exclusive):",
+    "<<<BODY",
+    text,
+    "BODY>>>"
+  ].join("\n");
+  const cfg = await loadAgentConfig();
+  return new Promise((resolveOut, reject) => {
+    const child = spawn(claudeCli, ["-p", "--model", cfg.claude.model, "--allowedTools", "mcp__claude_ai_Gmail__send_message", prompt], {
+      cwd: root, env: { ...process.env, FORCE_COLOR: "0" }, stdio: ["ignore", "pipe", "pipe"]
+    });
+    let out = "", err = "";
+    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("weekly email timed out")); }, 300000);
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", (e) => { clearTimeout(timer); reject(e); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0 && /\bSENT\b/.test(out) && !/ERROR/.test(out)) resolveOut(out.trim());
+      else reject(new Error((out.trim() || err.trim() || `claude exited ${code}`).slice(0, 400)));
+    });
+  });
+}
+
+async function runWeekly({ force = false } = {}) {
+  const cfg = await loadAutomation();
+  const email = await buildWeeklyEmail();
+  await mkdir(weeklyDir, { recursive: true });
+  const file = join(weeklyDir, `weekly_${localDate()}.md`);
+  await writeFile(file, `# ${email.subject}\n\n${email.text}\n`, "utf8");
+  const base = { weeklyLastAt: new Date().toISOString(), weeklySubject: email.subject, weeklyFile: file };
+  if (!cfg.weeklyEmailTo) {
+    await saveAutomationState({ ...base, weeklyStatus: "SAVED", weeklyError: "No weeklyEmailTo set in tracking/automation.json; summary saved only." });
+    return { ok: false, saved: file };
+  }
+  try {
+    await sendWeeklyEmail({ to: cfg.weeklyEmailTo, subject: email.subject, text: email.text });
+    await saveAutomationState({ ...base, weeklyStatus: "SENT", weeklyError: "" });
+    return { ok: true, saved: file };
+  } catch (error) {
+    await saveAutomationState({ ...base, weeklyStatus: "FAILED", weeklyError: error.message });
+    if (force) throw error;
+    return { ok: false, error: error.message };
+  }
+}
+
+async function automationTick() {
+  if (automationBusy) return;
+  automationBusy = true;
+  try {
+    const cfg = await loadAutomation();
+    if (!cfg.enabled) return;
+    const now = new Date();
+    const dailyDue = !ranSince(cfg.state.dailyLastAt, lastOccurrence(now, cfg.dailyTime));
+    // Skip a daily slot that is more than 12 hours stale (e.g. the Mac was off all day)
+    // rather than starting a long run late in the evening; tomorrow's slot still runs.
+    const dailyFresh = now - lastOccurrence(now, cfg.dailyTime) < 12 * 3600000;
+    if (dailyDue && dailyFresh && !(await runInProgress())) {
+      await saveAutomationState({ dailyLastDate: localDate(now), dailyLastAt: now.toISOString() });
+      const run = await startSoloRun({ agent: cfg.dailyAgent === "claude" ? "claude" : "codex", scope: { london: cfg.dailyLondon }, automatic: true });
+      await saveAutomationState({ dailyLastRequest: run.id });
+      console.log(`[automation] started daily run ${run.id}`);
+      return;
+    }
+    const isWeeklyDue = !ranSince(cfg.state.weeklyLastAt, lastOccurrence(now, cfg.weeklyTime, Number(cfg.weeklyDay)));
+    if (isWeeklyDue && !(await runInProgress())) {
+      const r = await runWeekly();
+      console.log(`[automation] weekly summary ${r.ok ? "sent" : "not sent"}: ${r.error || r.saved}`);
+    }
+  } catch (error) {
+    console.error("[automation]", error.message);
+  } finally {
+    automationBusy = false;
+  }
+}
 
 // A request is only RUNNING while THIS process is supervising its child. If the
 // server died or was restarted mid-run, that supervision is gone: nothing will ever
@@ -1407,4 +1494,6 @@ server.listen(port, "127.0.0.1", async () => {
   } catch (error) {
     console.error("Could not reconcile interrupted runs:", error.message);
   }
+  setInterval(automationTick, 60_000);
+  setTimeout(automationTick, 15_000);
 });

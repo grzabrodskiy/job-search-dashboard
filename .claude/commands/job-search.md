@@ -16,7 +16,7 @@ During the search:
 - Exclude postings whose ad is written entirely in German unless it explicitly says German is not required (e.g. "no German required", "Deutschkenntnisse nicht erforderlich") — the harvester tags these `german-only`.
 - Include approximate salary range and a critical fit verdict for every qualified role.
 - Store/display the internal position ID whenever available; write `not exposed` if no req/ATS/posting ID is visible.
-- Downgrade or exclude keyword matches that are under-leveled, likely unsponsored, weak on compensation, duplicate active applications, or recently rejected employers.
+- Downgrade or exclude keyword matches that are under-leveled, weak on compensation, duplicate active applications, or recently rejected employers. Set priority and `nextAction` from the employer's tier in `dashboard/scripts/employer_tiers.json` (A/IO apply directly; B referral first, MEDIUM max; C warm intro only, LOW) — see "Employer Tier Decides the Route" in `workflows/search_session.md`. London scope follows the run prompt; without one, only `bridge: true` employers (see "London" in the same file).
 - HIGH priority must be developer-first. Architect, manager, customer-solution, implementation, sales engineering, TPM, guild/standards, or strategy-heavy roles are MEDIUM at best unless the candidate explicitly wants that track.
 - Add qualified roles to `roles[]` in `tracking/search_results.json` (id from `meta.nextId`, single `status`, `linkStatus` from VERIFIED/DIRECT/SEARCH/UNVERIFIED/STALE, `peerReviewed` true/false). Dedupe against existing roles.
 - `reports/search_results.md` is generated from the JSON on dashboard save — do not hand-edit it.

@@ -6,7 +6,7 @@ in `config/candidate.json` (`searchBrief`) — read it first; everything below i
 
 ## Before Searching
 
-0. **Co-recruiter sync (do this first):** Read `workflows/collaboration_protocol.md` and `memory/coordination_board.md`. Reserve a number block and post an "in progress" claim before editing trackers, so Claude and Codex do not collide.
+0. **Co-recruiter sync:** Read `memory/coordination_board.md`. Post an "in progress" claim only when the other agent may be running at the same time (see `workflows/collaboration_protocol.md`); a solo dashboard run allocates ids straight from `meta.nextId`.
 1. Read `config/candidate.json` for the candidate profile, `searchBrief`, and constraints.
 2. Read `CLAUDE.md` (and `AGENTS.md` if running in Codex).
 3. Read `memory/README.md` and `memory/agent_memory.md`.
@@ -24,8 +24,51 @@ in `config/candidate.json` (`searchBrief`) — read it first; everything below i
 - Exclude roles below `searchBrief.levelFilter`, below about 70% fit, requiring a language the candidate lacks, or explicit no-sponsorship (when sponsorship is needed).
 - **German-only ads (family decision 2026-11-22):** exclude any posting whose ad is written entirely in German, unless the ad explicitly says German is not required (e.g. "no German required", "German is not a requirement", "keine Deutschkenntnisse erforderlich"). Silence about German does not count, and neither does "English-speaking team" or "English is our working language" on its own. A bilingual ad, or an English ad with a German benefits line, is not German-only. The harvester tags these rows `german-only`; apply the same rule to untagged and web-found postings.
 - **Current-employer roles** are in scope as standard external applications, but follow `currentEmployerExclusion` in `config/candidate.json` (do not use its internal mobility platform; do not surface the candidate's own current role/team).
-- Do not infer sponsorship too strongly from silence. Use `likely`, `unclear`, or `excluded`.
+- Do not infer sponsorship too strongly from silence. Use `likely`, `unclear`, or `excluded`, and take the default from the employer's tier (next section), never from company size.
 - Prefer the candidate's target locations in the order given in `searchBrief.targetLocations`.
+
+## Employer Tier Decides the Route (strategy review 2026-12-12)
+
+When the candidate needs a Swiss permit (`searchBrief.needsSponsorship`), the employer matters more than the posting. Cold applications to Tier C Swiss employers are usually filtered on work authorisation before anyone reads the CV. **Tiers apply to Swiss roles only.**
+
+`dashboard/scripts/employer_tiers.json` assigns every known employer a tier. The harvester stamps `employerTier`, `route`, `bridge` and `swissHub` on each row, and the dashboard shows them on each role.
+
+| Tier | Meaning | Route for a Swiss role | Max priority |
+|---|---|---|---|
+| **A** | Sponsors third-country hires routinely (big tech, AI labs, hedge funds/HFT, commodity traders) | **Apply directly**, and line up a referral in parallel | HIGH |
+| **IO** | International organisation (CERN, BIS, WIPO…): legitimation card, outside the quota system | **Apply directly** | HIGH |
+| **B** | Sponsors selectively for senior niche hires (global banks, insurers, larger Swiss tech) | **Referral first**: `nextAction` must say to find a referral or recruiter before applying | MEDIUM |
+| **C** | Rarely sponsors non-EU hires (Swiss domestic banks, Swiss SMEs, most startups) | **Warm intro only**: `nextAction` says do not cold-apply | LOW (unless the ad explicitly offers sponsorship) |
+
+- Unknown employers default to **B** for direct ATS sources and **C** for aggregator (jobs.ch/jobup.ch) rows. When you learn something concrete (ad text, recruiter reply, a known hire), add or correct the employer in `employer_tiers.json` with a one-line `note`.
+- A Tier A/IO Swiss role that fits is the most valuable thing a run can find. Work those rows first.
+
+## London
+
+London roles need no Swiss permit, so employer tiers and routes do not apply to them. How much of London a run covers is chosen in the dashboard's search dialog and stated in the run prompt, which wins over anything written here:
+
+| Choice | In scope | Harvest rows |
+|---|---|---|
+| **Off** | No London roles | none |
+| **Swiss-linked employers** (default) | Employers flagged `bridge: true` in `employer_tiers.json`: they have a Swiss engineering hub, so an internal transfer later is possible and skips the Swiss labour-market test | `track: "london-bridge"` |
+| **All employers** | Any London employer | also `track: "london"`, including the boards in `londonSources` |
+
+- On a Swiss-linked run, cap London roles at MEDIUM unless the fit is exceptional, prefer teams that also exist at the Swiss hub, and name the hub in `statusNote`.
+- On an all-employers run, set priority from the match rubric alone, HIGH included. Mention a Swiss hub in `statusNote` as a plus.
+- Roles elsewhere in the UK are out of scope unless the run's focus note names them.
+- To harvest by hand: `node dashboard/scripts/fetch_ats.mjs --london=off|bridge|all`. To add a London-only employer, add its ATS slug to `londonSources` in `ats_sources.json`.
+
+## Hard Exclusions
+
+The harvester moves rows that break a family rule into `excluded[]` (not `candidates[]`), each with `reasons`:
+- `permit-required`: the ad demands an existing Swiss/EU permit or says no sponsorship (UK roles are exempt)
+- `german-only`: the ad is written entirely in German
+- `fixed-term`: contract, temporary, or external payroll
+- `years`: the ad asks for more years of experience than `hardExcludes.maxRequiredYears`
+- `people-manager`: an Engineering Manager / Head of title
+- `closed`: closed in the ATS
+
+Rules are configured in `ats_sources.json` → `hardExcludes`. Do not log excluded rows. If you read one and the rule clearly misfired, you may log it, and you must report the misfire in the run summary's issues so the rule can be fixed.
 
 ## ATS Harvest First
 
@@ -80,7 +123,7 @@ Cross-check every candidate against the existing `roles[]` (match on company + r
 - **Evidence threshold:** quote or paraphrase the posting's actual responsibilities and requirements. Do not infer fit from title, company, or keywords alone.
 - **Location:** verify the posting's actual city — a title containing APAC / EMEA / a city / "remote-US" overrides any assumption. Follow `searchBrief.targetLocations`.
 - **Primary-region-first ranking (family decision 2026-07-26).** The first tier of `searchBrief.targetLocations` is the relocation goal; later tiers are a backup, not peers. Location is a **priority input, not just a filter**: at equal role fit, a primary-region role outranks a backup-tier one. A backup-tier role is HIGH only when it is an exceptional fit with no primary-region equivalent currently open — otherwise cap it at MEDIUM. Work the primary slice of the harvest to exhaustion **before** spending curation budget on backup-tier rows (`fetch_ats.mjs` sorts `candidates[]` primary-region-first via `primaryLocationFilters` and reports `meta.primaryCount`, so this is just "start at the top"). Never let the backup tier crowd the shortlist: when this rule was written the backup tier had reached 28 of 44 active roles, which is the failure mode it exists to prevent.
-- **Sponsorship:** likely / unclear / excluded (see `searchBrief.sponsorship`). Large multinationals & banks → likely; startups → confirm first.
+- **Sponsorship:** likely / unclear / excluded, defaulted from the employer tier (see "Employer Tier Decides the Route"). An explicit "no sponsorship" / "valid permit required" in the ad → excluded, whatever the tier.
 - **Not** already applied/rejected. Current-employer roles are allowed per `currentEmployerExclusion`.
 
 ## Critical Suitability Gate
@@ -92,7 +135,7 @@ Before logging or promoting a lead, write a short negative-fit check:
 - Is it an architect role rather than developer-first delivery? If yes, downgrade unless the candidate explicitly wants architecture ownership.
 - Is it really a DevOps/SRE/infra/MLOps/model-serving role dressed up as engineering? If yes, exclude or LOW.
 - Does the core stack demand a `searchBrief.weakLanguages` language at senior depth with no ramp-up room? If yes, exclude or downgrade.
-- Is sponsorship weak because the employer is a startup, contract recruiter, or asks for an existing local work permit?
+- Is sponsorship weak, either because the employer is Tier C or because the ad asks for an existing local work permit? If so, apply the tier route; do not rate it as a direct application.
 - Is compensation likely materially below the candidate's current-level alternatives?
 - Has the candidate recently been rejected by this employer, or is there an active application already in the pipeline?
 
@@ -108,6 +151,8 @@ Capture these for each qualified role: Company, exact Role Title, Internal Posit
 - Set the base `status` (`NEW`/`OPEN`/`APPLIED`/`DECLINED`/`ARCHIVED`) and put reasons/caveats in `statusNote`. New finds = `NEW`; demote prior `NEW` to `OPEN` only if their `createdDate` is more than 7 days ago. Set base `DECLINED` only for employer rejections, base `APPLIED` only on recruiter evidence — the family's `userApplied`/`userRejected` ticks handle their own actions. Never set `userApplied`, `userRejected`, or `comments`.
 - Store the internal position ID in `internalId` whenever exposed (Workday req IDs, Greenhouse/Lever/Ashby IDs, SuccessFactors req IDs, `gh_jid`, numeric IDs in employer URLs); else `not exposed`.
 - Set `salaryRange` (ALWAYS — estimate with ` (est.)` if unstated), `pros` (array), `cons` (array), `fitRiskSummary`, `nextAction`, `priority`, and `linkStatus` (`VERIFIED`/`DIRECT`/`SEARCH`/`UNVERIFIED`/`STALE`). Set `peerReviewed` only when the OTHER model reviewed it.
+- **`statusNote` is one or two plain sentences (about 300 characters at most)** describing the current state and the next step, written for the family. No run ids, "Found-by" tags, review-protocol labels, or dated history; put longer reasoning in `memory/agent_memory.md` if it is durable.
+- **Application stage:** when email evidence shows progress, set `stage` to `SCREEN`, `ASSESSMENT`, `INTERVIEW`, `FINAL` or `OFFER`, and never lower a stage. `channel` (`COLD`/`REFERRAL`/`RECRUITER`/`INBOUND`/`NETWORK`) is family-owned. Set it only when the email makes it unambiguous (e.g. an inbound recruiter approach). The dashboard's Pipeline view is built from these two fields.
 - `reports/search_results.md` is GENERATED from the JSON — never hand-edit it (the dashboard regenerates it on save).
 - ONLY the final step of a full pipeline run pushes ONE run summary to the **END** of `runSummaries[]` — use `.push()` or `[...existing, newEntry]`, never prepend (intermediate steps must not write summaries — duplicates break the dashboard): `{date, agent, requestId, newRoles, archived, removed, emails:{applications,replies,rejections,interviews}, highlights, marketNotes}` (real counts; 0 when N/A). Powers the dashboard "Latest run" tab.
 - Check `tracking/dashboard_requests.json` for user-created action requests and update/close requests you handle.
@@ -115,13 +160,13 @@ Capture these for each qualified role: Company, exact Role Title, Internal Posit
 
 ## Consolidated Search Results Format
 
-The single source is `tracking/search_results.json` (`roles[]`); `reports/search_results.md` is generated from it (sections: Best Jobs ranked, Applications, All Roles, Latest Gmail Status Updates). Each role must include: `id` (permanent `R-####`), `createdDate`/`lastUpdate`, `company`, `role`, `internalId`, `location`, `link`, `status` (+ `statusNote`), family-owned `userApplied`/`userRejected`/`comments` (never set by agents), `peerReviewed`, `priority`, `linkStatus`, `salaryRange` (always), `pros` (array, green list), `cons` (array, amber list), `fitRiskSummary`, and `nextAction`.
+The single source is `tracking/search_results.json` (`roles[]`); `reports/search_results.md` is generated from it (sections: Best Jobs ranked, Applications, All Roles, Latest Gmail Status Updates). Each role must include: `id` (permanent `R-####`), `createdDate`/`lastUpdate`, `company`, `role`, `internalId`, `location`, `link`, `status` (+ `statusNote`), family-owned `userApplied`/`userRejected`/`comments` (never set by agents), `peerReviewed`, `priority`, `linkStatus`, `salaryRange` (always), `pros` (array, green list), `cons` (array, amber list), `fitRiskSummary`, and `nextAction`. Optional: `stage` (agent or family, from evidence) and `channel` (family). Tier, route, region and harvest liveness are **computed** by the dashboard; do not store them on roles.
 
 ## Application Tips (consider when recommending a role)
 
 ### Before applying
-- Check the candidate's network for a connection at the company — a referral dramatically increases response rates. If there is a clear connection, flag it in `nextAction` ("seek referral via [Name]") and recommend pursuing it before cold-applying.
-- Confirm the company sponsors when the candidate needs sponsorship. Large multinationals = likely; scaleups/startups = check the posting or HR; no sponsorship = exclude.
+- Check `tracking/contacts.json` (the dashboard's Network tab) for someone at the company. A referral changes who reads the application, which matters most for Tier B/C employers. If there is a contact, name them in `nextAction` ("ask [Name] for a referral"). The dashboard's **Outreach messages** button drafts the note.
+- Follow the employer-tier route (Apply directly / Referral first / Warm intro only). Never write "large company, likely sponsors".
 - If a role requires a language the candidate lacks, skip unless the posting says the candidate's language is accepted.
 
 ### Cover letter — what to lead with
@@ -141,4 +186,4 @@ The single source is `tracking/search_results.json` (`roles[]`); `reports/search
 - `reports/search_results.md` regenerated from the JSON (not hand-edited).
 - `tracking/dashboard_requests.json` checked and any handled request closed or annotated.
 - `memory/search_history.md` updated; durable lessons in `memory/agent_memory.md`; improvements in `memory/improvements.md`.
-- **Coordination Board updated:** release your number block, clear "in progress" claims, leave any `@peer` handoffs.
+- **Coordination Board updated** (only if you posted a claim): clear it and leave any `@peer` handoffs. Keep entries to a few lines.

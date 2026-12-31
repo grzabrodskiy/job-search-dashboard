@@ -26,7 +26,8 @@ description: Use when working in the JobSearch workspace on the candidate's job 
 - **Current-employer roles:** in scope as standard external applications, but follow `currentEmployerExclusion` in `config/candidate.json` — do not use the employer's internal mobility platform and do not surface the candidate's own current role/team.
 - Exclude (or LOW only) DevOps/SRE/infra/MLOps/model-serving roles (production K8s ops, Terraform/Ansible IaC, observability/on-call, vLLM/Triton/KServe inference-stack operations). This candidate builds software/products/agents, not platform operations.
 - Exclude or downgrade roles requiring one of the candidate's `searchBrief.weakLanguages` as a hard senior requirement (e.g. "strong modern C++, 8+ yrs"). The candidate's strong languages are in `searchBrief.strongLanguages`. Keep only if the language is one of several accepted or the role allows ramp-up time.
-- Treat sponsorship cautiously: mark it as likely only for known large sponsors or explicit sponsorship language; otherwise mark unclear.
+- Treat sponsorship cautiously: default it from the employer's tier in `dashboard/scripts/employer_tiers.json` (A/IO apply directly; B referral first, MEDIUM max; C warm intro only, LOW) — see "Employer Tier Decides the Route" in `workflows/search_session.md`. Explicit "no sponsorship / valid permit required" in the ad means exclude.
+- London scope (off, Swiss-linked employers, or all employers) is set per run in the prompt; see "London" in `workflows/search_session.md`.
 - Include an approximate salary range for every qualified or audited role. Mark it stated if from the posting, otherwise estimated from market data for role/location/seniority.
 - Store/display the internal position ID whenever available. Use the employer/ATS req ID, Workday ID, Greenhouse/Lever/Ashby ID, SmartRecruiters ID, `gh_jid`, or numeric ID embedded in the role URL; use `not exposed` only after checking.
 - Do a negative-fit check before ranking a role highly: under-leveling, startup sponsorship risk, weak compensation, generic implementation work, prior rejection, or duplicate active application should downgrade or exclude the role.
@@ -48,7 +49,7 @@ For each qualified role, capture:
 - Critical fit verdict: why it is worth the candidate's time and the main reason it might not be.
 - Priority: HIGH, MEDIUM, or LOW.
 
-HIGH should mean strong skill fit, seniority fit, target location or employer, and sponsorship likely. MEDIUM should mean good fit with some uncertainty. LOW should mean watchlist quality only.
+HIGH should mean strong skill fit, seniority fit, target location, and a Tier A/IO employer (Tier B is MEDIUM at most, with a referral-first next action). MEDIUM should mean good fit with some uncertainty. LOW should mean watchlist quality only.
 
 ## Updating Trackers
 

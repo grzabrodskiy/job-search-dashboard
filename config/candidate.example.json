@@ -2,7 +2,10 @@
   "displayName": "Amber",
   "fullName": "Amber Russian Gold",
   "phone": "+44 7700 900123",
-  "emails": ["amber.russiangold@example.com", "amber.russiangold.jobs@example.com"],
+  "emails": [
+    "amber.russiangold@example.com",
+    "amber.russiangold.jobs@example.com"
+  ],
   "linkedin": "linkedin.com/in/amberrussiangold",
   "cvPath": "../CVs/Amber Russian Gold CV.pdf",
   "currentEmployer": "Acme Financial",
@@ -16,6 +19,11 @@
     "levelFilter": "Senior/Staff/Principal/EM",
     "strongLanguages": "Java, Python, JavaScript/TypeScript (Go OK)",
     "weakLanguages": "C++, Rust (downgrade roles demanding these at hard senior depth with no ramp-up)",
-    "sponsorship": "EU citizen — no visa sponsorship required within the EU/EEA."
-  }
+    "sponsorship": "EU citizen — no visa sponsorship required within the EU/EEA.",
+    "needsSponsorship": false,
+    "citizenships": [
+      "EU"
+    ]
+  },
+  "workAuthorization": "EU citizen: free to work anywhere in the EU/EEA and Switzerland."
 }

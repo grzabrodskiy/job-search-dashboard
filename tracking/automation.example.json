@@ -1,0 +1,12 @@
+{
+  "enabled": false,
+  "dailyTime": "07:00",
+  "dailyAgent": "codex",
+  "dailyLondon": "bridge",
+  "weeklyDay": 5,
+  "weeklyTime": "09:00",
+  "weeklyAgent": "claude",
+  "weeklyEmailTo": "",
+  "dashboardUrl": "http://127.0.0.1:3000/",
+  "state": {}
+}

@@ -9,6 +9,7 @@ node_modules/
 tmp_*.mjs
 tmp_*.js
 /scratch/
+/tmp/
 
 # ── Private candidate identity (PII) — NEVER commit ──
 config/candidate.json
@@ -32,6 +33,10 @@ memory/agent_memory_archive.md
 memory/search_history.md
 memory/coordination_board.md
 memory/improvements.md
+memory/archive/
 
 # ── Local, machine-specific config ──
 .claude/settings.local.json
+
+# CV research and drafts describe the candidate — keep local
+research_notes/

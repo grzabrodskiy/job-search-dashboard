@@ -1,0 +1,23 @@
+{
+  "meta": {
+    "version": 1,
+    "note": "Networking contacts for referrals and introductions. Edited from the dashboard's Network tab; agents read it (outreach drafts use these names) but do not write it. Statuses: TO_CONTACT, MESSAGED, REPLIED, MEETING, REFERRED, DORMANT."
+  },
+  "contacts": [
+    {
+      "id": "C-0001",
+      "name": "Sam Example",
+      "company": "Example Bank",
+      "title": "Engineering Director",
+      "relation": "former colleague",
+      "linkedin": "",
+      "email": "",
+      "status": "TO_CONTACT",
+      "lastContact": "",
+      "nextStep": "ask whether the Zurich platform team is hiring",
+      "nextDate": "",
+      "roleIds": [],
+      "notes": "Sample entry; delete it."
+    }
+  ]
+}

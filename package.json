@@ -7,6 +7,7 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "dashboard": "node dashboard/server.mjs",
+    "test": "node --test dashboard/test/*.test.mjs",
     "harvest": "node dashboard/scripts/fetch_ats.mjs",
     "harvest:browser": "node dashboard/scripts/fetch_browser.mjs"
   },

@@ -60,8 +60,8 @@ JobSearch/
 - Claude and Codex should both read `memory/README.md`, `memory/agent_memory.md`, and
   `workflows/memory_protocol.md` at the start of substantive job-search work.
 - **Co-recruiter coordination:** read `workflows/collaboration_protocol.md` and
-  `memory/coordination_board.md` first; reserve a number block and post an in-progress claim before
-  editing trackers (Claude and Codex work the same desk).
+  `memory/coordination_board.md` first. Post a claim and reserve ids only when both agents run at
+  the same time; a solo run takes ids straight from `meta.nextId`. Peer review is optional.
 - Use `workflows/search_session.md` as the shared search playbook.
 - After every search run, update `memory/search_history.md`; add durable lessons to
   `memory/agent_memory.md`; add process ideas to `memory/improvements.md`.
@@ -105,8 +105,16 @@ with displayed status `APPLIED`, mapping each reply back to its role by permanen
 - **Store the internal position ID when available** (job req ID, Workday/Greenhouse/Lever/Ashby/
   SmartRecruiters ID, `gh_jid`, or numeric ID in the URL). If none is visible, write `not exposed`.
 - Always check the current state of tracking files before making changes.
-- Prioritize roles that mention visa sponsorship or are at large companies known to sponsor (when
-  the candidate needs sponsorship — see `searchBrief.sponsorship`).
+- **Sponsorship follows the employer tier, not company size** (when `searchBrief.needsSponsorship`):
+  the employer's tier in `dashboard/scripts/employer_tiers.json` (A/IO apply directly; B referral first, MEDIUM max; C warm intro only, LOW) — see "Employer Tier Decides the Route" in `workflows/search_session.md`.
+- **London:** each run's search dialog sets London to off, Swiss-linked employers only (default:
+  `bridge: true` in `employer_tiers.json`), or all employers. Harvest rows are marked
+  `track: "london-bridge"` or `track: "london"`. See "London" in `workflows/search_session.md`.
+- **Hard exclusions:** rows in the harvest's `excluded[]` broke a family rule (permit required,
+  German-only, fixed-term, too many years required, people-manager title, closed). Do not log them.
+- **Network & pipeline:** `tracking/contacts.json` (dashboard People tab) holds referral contacts;
+  agents read it but do not write it. Record application progress in a role's `stage`
+  (SCREEN/ASSESSMENT/INTERVIEW/FINAL/OFFER) from email evidence.
 - **Current employer:** roles at the candidate's current employer (see `config/candidate.json`
   `currentEmployer`) are in scope as standard external applications, but follow
   `currentEmployerExclusion` — do not use its internal mobility platform and do not surface the

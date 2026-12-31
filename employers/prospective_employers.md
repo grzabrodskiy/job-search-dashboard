@@ -8,6 +8,8 @@ This is not an exclusive list, we should always search for as wide number of fir
 - Location codes: ZH=Zurich, ZG=Zug, GE=Geneva, BS=Basel, MU=Munich, PA=Paris
 - Sponsorship: Y=known to sponsor, L=likely (large multinational), ?=unknown
 
+> **Superseded for sponsorship (2026-12-12):** the Y/L/? column below predates the strategy review and is too optimistic for Swiss domestic firms. Use the employer tiers in `dashboard/scripts/employer_tiers.json` (A / IO / B / C), which drive priority and the application route; see "Employer Tier Decides the Route" in `workflows/search_session.md`. This file remains the discovery list.
+
 ---
 
 ## Swiss Banks
