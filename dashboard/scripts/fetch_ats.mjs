@@ -16,6 +16,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LONDON_SCOPES } from "../public/shared.js";
 import { readJson, writeJsonAtomic } from "../lib/store.mjs";
+import { hiddenInput, parseJobList, parseJobPage } from "../lib/brassring.mjs";
 import {
   buildAliasMap,
   normalizeCompany as normalizeCompanyShared,
@@ -102,7 +103,8 @@ async function readJsonSafe(path, fallback) {
 // backoff (honouring Retry-After) instead of being reported as a dead source.
 const HOST_LIMITS = [
   { key: "workday", re: /(^|\.)myworkdayjobs\.com$/i, concurrency: 2, gapMs: 400 },
-  { key: "google", re: /(^|\.)google\.com$/i, concurrency: 3, gapMs: 150 }
+  { key: "google", re: /(^|\.)google\.com$/i, concurrency: 3, gapMs: 150 },
+  { key: "ubs", re: /^jobs\.ubs\.com$/i, concurrency: 3, gapMs: 150 }
 ];
 const DEFAULT_LIMIT = { concurrency: 8, gapMs: 0 };
 const MAX_RETRIES = 3;
@@ -961,7 +963,67 @@ async function fetchAmazonJobs(source) {
   return { jobs: [...byId.values()] };
 }
 
+// Brassring (UBS). The keyword search ranks and truncates, so read the whole board with an
+// empty search, then open the job page only for rows that will be kept.
+const BRASSRING_MAX_PAGES = 40;
+async function fetchBrassring(source, filters) {
+  const root = `https://${source.host}/TGnewUI/Search`;
+  const ids = `partnerid=${source.partnerId}&siteid=${source.siteId}`;
+  const home = `${root}/Home/Home?${ids}`;
+  const start = await politeFetch(home, { headers: { "User-Agent": UA } }, async (res) => ({
+    page: await res.text(),
+    cookie: res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ")
+  }));
+  if (start.error) return { error: start.error };
+  const token = hiddenInput(start.data.page, "__RequestVerificationToken");
+  if (!token) return { error: "no session token on the search page" };
+
+  const listPage = (pageNumber) => politeFetch(`${root}/Ajax/ProcessSortAndShowMoreJobs`, {
+    method: "POST",
+    headers: {
+      "User-Agent": UA, "Content-Type": "application/json;charset=UTF-8", Accept: "application/json",
+      "X-Requested-With": "XMLHttpRequest", Referer: home, RFT: token, Cookie: start.data.cookie
+    },
+    body: JSON.stringify({
+      partnerId: String(source.partnerId), siteId: String(source.siteId), keyword: "", location: "",
+      keywordCustomSolrFields: "JobTitle,FORMTEXT2,FORMTEXT21,AutoReq",
+      locationCustomSolrFields: "FORMTEXT2,FORMTEXT21,FORMTEXT23",
+      facetfilterfields: { Facet: [] }, powersearchoptions: { PowerSearchOption: [] },
+      SortType: "LastUpdated", pageNumber, linkId: null, turnOffHttps: false, Latitude: 0, Longitude: 0,
+      encryptedsessionvalue: hiddenInput(start.data.page, "CookieValue")
+    })
+  }, (res) => res.json());
+
+  const byId = new Map();
+  for (let page = 1, total = Infinity; page <= BRASSRING_MAX_PAGES && byId.size < total; page++) {
+    let { data, error } = await listPage(page);
+    if (error) ({ data, error } = await listPage(page));
+    // A partial board would make the missing jobs look closed, so report it as failed.
+    if (error) return { error: `page ${page}: ${error}` };
+    const jobs = parseJobList(data);
+    if (!jobs.length) break;
+    total = data.JobsCount || total;
+    for (const j of jobs) byId.set(j.id, j);
+  }
+  if (!byId.size) return { error: "the job list came back empty" };
+
+  const jobs = await Promise.all([...byId.values()].map(async (j) => {
+    const job = { role: j.role, location: j.location, internalId: j.id, link: j.link, postedAt: j.postedAt, description: htmlToText(j.summary) };
+    if (!matches(job, filters)) return job;
+    const { data: page } = await getText(j.link);
+    const detail = page && parseJobPage(page);
+    if (!detail) return job;
+    // The list names only the region ("United Kingdom"); the job page has the city.
+    const cities = detail.city.split(/\s*,\s*/).filter((c) => c && !job.location.toLowerCase().includes(c.toLowerCase()));
+    if (cities.length) job.location = `${cities.join("; ")}${cities.length > 1 ? "; " : ", "}${job.location}`;
+    job.description = [detail.reference && `Job reference ${detail.reference}`, htmlToText(detail.html)].filter(Boolean).join("\n\n");
+    return job;
+  }));
+  return { jobs };
+}
+
 const providers = {
+  brassring: (s, f) => fetchBrassring(s, f),
   amazonjobs: (s) => fetchAmazonJobs(s),
   greenhouse: (s) => fetchGreenhouse(s.slug),
   lever: (s) => fetchLever(s.slug),

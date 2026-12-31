@@ -177,7 +177,7 @@ async function harvestIndex(aliasMap) {
 // Only these providers list an employer's WHOLE board, so absence means closed. The
 // others (Workday/Google/Goldman/Amazon queries, SuccessFactors filters) return search
 // results, and a posting outside the query is not evidence of anything.
-const FULL_BOARD_PROVIDERS = new Set(["greenhouse", "lever", "ashby", "smartrecruiters"]);
+const FULL_BOARD_PROVIDERS = new Set(["greenhouse", "lever", "ashby", "smartrecruiters", "brassring"]);
 // Stored ids are free text ("Lever 4e01…", "SIX ref 7835; URL id 1380295833"), so match
 // on id-shaped tokens from both the id and the link: UUIDs and long digit runs.
 function idTokens(...texts) {

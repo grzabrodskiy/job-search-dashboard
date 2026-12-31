@@ -9,6 +9,7 @@ import { locationScopeText } from "../lib/scope.mjs";
 import { mergeDashboardEdits } from "../lib/edits.mjs";
 import { refuseReason } from "../lib/guard.mjs";
 import { readJson, withLock, writeJsonAtomic } from "../lib/store.mjs";
+import { parseJobList, parseJobPage } from "../lib/brassring.mjs";
 import { generateMarkdown } from "../lib/report.mjs";
 import { buildWeeklySummary } from "../lib/weekly.mjs";
 
@@ -108,4 +109,28 @@ test("status, ranking and the generated texts agree", () => {
   assert.ok(best.indexOf("LondonCo") < best.indexOf("SwissCo"));
   assert.doesNotMatch(best, /OldCo/);
   assert.match(buildWeeklySummary({ roles, roleMeta }).text, /LondonCo/);
+});
+
+test("Brassring: job list and job page are read into plain rows", () => {
+  const q = (o) => Object.entries(o).map(([QuestionName, Value]) => ({ QuestionName, Value }));
+  const [job, both] = parseJobList({ Jobs: { Job: [
+    { Link: "https://jobs.example/1", Questions: q({ reqid: "353946", jobtitle: "Architect &amp; Lead", formtext23: "Schweiz - Zürich ", lastupdated: "22-Dec-2026" }) },
+    { Link: "https://jobs.example/2", Questions: q({ reqid: "2", jobtitle: "Quant", formtext23: "United Kingdom, United States - New York" }) }
+  ] } });
+  assert.deepEqual([job.id, job.role, job.location, job.postedAt], ["353946", "Architect & Lead", "Switzerland - Zürich", "2026-12-22"]);
+  assert.equal(regionOf(job.location), "CH");
+  assert.equal(both.location, "United Kingdom; United States - New York");
+  assert.equal(regionOf(both.location), "LONDON");
+
+  const fields = [
+    { VerityZone: "formtext2", QuestionName: "City", AnswerValue: "London" },
+    { VerityZone: "jobdescription", QuestionName: "Key responsibilities", AnswerValue: '<b>Build "things"</b> &amp; more' },
+    { VerityZone: "formtext60", QuestionName: "About us", AnswerValue: "x".repeat(200) }
+  ];
+  const value = JSON.stringify({ Jobdetails: { JobDetailQuestions: fields } }).replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+  const page = parseJobPage(`<input id="preLoadJSON" type="hidden" value="${value}">`);
+  assert.equal(page.city, "London");
+  assert.match(page.html, /Build "things"<\/b> &amp; more/);
+  assert.doesNotMatch(page.html, /About us/);
+  assert.equal(parseJobPage("<html></html>"), null);
 });

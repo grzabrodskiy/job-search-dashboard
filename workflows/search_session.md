@@ -72,7 +72,7 @@ Rules are configured in `ats_sources.json` → `hardExcludes`. Do not log exclud
 
 ## ATS Harvest First
 
-`tracking/ats_candidates.json` is a pre-fetched list of **live** postings pulled straight from employer ATS JSON APIs (Greenhouse/Lever/Ashby/SmartRecruiters/Workday) plus Google Careers by `dashboard/scripts/fetch_ats.mjs`. It is multi-employer — every employer in `dashboard/scripts/ats_sources.json` is harvested each run. These APIs are **not bot-blocked** the way rendered career pages are (`WebFetch` regularly gets HTTP 403 on Google/Lever/Ashby/SmartRecruiters/Workday pages, which is the main reason past runs "found nothing"). Always start discovery here:
+`tracking/ats_candidates.json` is a pre-fetched list of **live** postings pulled straight from employer ATS JSON APIs (Greenhouse/Lever/Ashby/SmartRecruiters/Workday/Brassring) plus Google Careers by `dashboard/scripts/fetch_ats.mjs`. It is multi-employer — every employer in `dashboard/scripts/ats_sources.json` is harvested each run. These APIs are **not bot-blocked** the way rendered career pages are (`WebFetch` regularly gets HTTP 403 on Google/Lever/Ashby/SmartRecruiters/Workday pages, which is the main reason past runs "found nothing"). Always start discovery here:
 
 1. If it is missing or `meta.fetchedAt` is older than today, run `node dashboard/scripts/fetch_ats.mjs` to refresh it (the dashboard pipeline does this automatically as step 0).
 2. Curate the candidates: apply the rubric below, dedupe against `roles[]`, log the genuine fits.

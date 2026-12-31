@@ -104,7 +104,8 @@ const EU_RE = /(^|[^\p{L}])(munich|münchen|muenchen|paris|france|germany|deutsc
 export function regionOf(location = "") {
   const l = String(location);
   if (SWISS_RE.test(l)) return "CH";
-  if (LONDON_RE.test(l) || UK_ONLY_RE.test(l)) return "LONDON";
+  // Places are separated by ";", so check each: "United Kingdom; New York" includes London.
+  if (LONDON_RE.test(l) || l.split(";").some((place) => UK_ONLY_RE.test(place))) return "LONDON";
   if (EU_RE.test(l)) return "EU";
   if (UK_RE.test(l)) return "UK";
   return "OTHER";
