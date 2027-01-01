@@ -2,7 +2,7 @@
 
 Use this prompt when running job searches. Before using it, read `workflows/search_session.md` (match rubric, application tips, output format, end-of-session checklist), `memory/agent_memory.md`, `tracking/search_results.json` (single source of truth), and `tracking/dashboard_requests.json`.
 
-**Start discovery from `tracking/ats_candidates.json`** — a pre-fetched list of live postings from employer ATS JSON APIs (not bot-blocked). Refresh with `node dashboard/scripts/fetch_ats.mjs` if stale. Log genuine fits even if their apply page is 403-blocked (mark `linkStatus UNVERIFIED`).
+**Start discovery from `tracking/ats_candidates.json`** — a pre-fetched list of live postings from employer ATS JSON APIs (not bot-blocked). Refresh with `node dashboard/scripts/fetch_ats.mjs` if stale. A role found any other way is logged only after you open the employer's own posting and confirm title, city and that it is open (see "Log Only Confirmed Openings" in `workflows/search_session.md`).
 
 ---
 

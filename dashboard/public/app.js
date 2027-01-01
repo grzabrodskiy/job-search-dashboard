@@ -1,6 +1,6 @@
 import {
   ACTIVE_STATUSES, LINK_STATUS_LABELS, STATUS_LABELS,
-  computeStatus, describeScope, normalizeScope, roleScore as scoreRole, scopeIsEmpty
+  computeStatus, describeScope, isUnconfirmed, normalizeScope, roleScore as scoreRole, scopeIsEmpty, shownPriority
 } from "./shared.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -190,8 +190,9 @@ function renderJobs() {
 }
 
 function priorityBadge(role) {
-  const label = priorityLabels.get(role.priority) ?? "Unset";
-  return `<span class="prio ${role.priority ? `pr-${escapeHtml(role.priority)}` : "pr-NONE"}" title="${label} priority">${label === "Unset" ? "?" : label[0]}</span>`;
+  const priority = shownPriority(role);
+  const label = priorityLabels.get(priority) ?? "Unset";
+  return `<span class="prio ${priority ? `pr-${escapeHtml(priority)}` : "pr-NONE"}" title="${label} priority">${label === "Unset" ? "?" : label[0]}</span>`;
 }
 
 // ---- company history ----
@@ -306,12 +307,16 @@ function decisionBox(role, field, label, locked, lockedTitle) {
     <input type="checkbox" data-id="${escapeHtml(role.id)}" data-field="${field}" ${role[field] || locked ? "checked" : ""} ${locked ? "disabled" : ""}><span>${label}</span></label>`;
 }
 
+const unconfirmedTag = (role) => (isActive(role) && isUnconfirmed(role)
+  ? `<span class="tag warn" title="Nobody has confirmed this on the employer's own site. Check that it is open, and where, before applying.">unverified</span>` : "");
+
 function roleRow(role) {
   const s = computeStatus(role);
   const open = openRows.has(role.id);
   const date = (s === "APPLIED" && role.appliedDate) || role.createdDate || "";
   const tags = [
     role.stage && `<span class="tag go">${escapeHtml(STAGE_SHORT[role.stage] || role.stage)}</span>`,
+    unconfirmedTag(role),
     isGone(role) && `<span class="tag warn" title="No longer on the employer's board">closed?</span>`,
     role.comments && `<span class="tag" title="${escapeHtml(role.comments)}">comment</span>`
   ].filter(Boolean).join("");
@@ -345,6 +350,8 @@ const MODEL_SHORT = {
   "claude-opus-4-8": "Opus 4.8",
   "claude-sonnet-5": "Sonnet 5",
   "claude-haiku-4-5-20251001": "Haiku 4.5",
+  "gpt-6.3-astra": "GPT-6.3 Astra",
+  "gpt-6.2-sol": "GPT-6.2 Sol",
   "gpt-5.6-sol": "GPT-5.6",
   "gpt-5.5": "GPT-5.5"
 };
@@ -508,7 +515,7 @@ function moveCard(role) {
   const viaPeople = ["REFERRAL_FIRST", "WARM_INTRO_ONLY"].includes(m.route);
   return `<div class="move">
     ${priorityBadge(role)}
-    <div class="move-text"><b>${escapeHtml(role.company)}</b> ${routeTag(role)}<div>${escapeHtml(role.role)}</div><div class="small">${escapeHtml(role.location || "")}</div></div>
+    <div class="move-text"><b>${escapeHtml(role.company)}</b> ${routeTag(role)} ${unconfirmedTag(role)}<div>${escapeHtml(role.role)}</div><div class="small">${escapeHtml(role.location || "")}</div></div>
     <div class="move-actions">
       ${url ? extLink(url, "Posting", "tiny btnlink") : ""}
       <button class="tiny" data-write="${viaPeople ? "outreach" : "letter"}" data-id="${escapeHtml(role.id)}">${viaPeople ? "Draft messages" : "Cover letter"}</button>

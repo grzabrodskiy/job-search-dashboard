@@ -18,7 +18,7 @@ description: Use when working in the JobSearch workspace on the candidate's job 
 
 - Use current web data; job postings and application links go stale quickly.
 - Prefer official employer career pages over job boards. Use job boards only for discovery when needed.
-- Verify specific role links where possible. If a posting cannot be linked directly, use the employer search page and mark link status as `Search`.
+- Log a web-found role only after opening the employer's own posting and confirming title, city and that it is open. Otherwise list it under the run summary's `issues` (see "Log Only Confirmed Openings" in `workflows/search_session.md`).
 - Prioritize the candidate's target locations in the order given in `searchBrief.targetLocations`.
 - Focus on the role types in `searchBrief.targetRoles` (typically senior backend, platform, distributed systems, applied AI/LLM, quant developer, tech lead).
 - Exclude roles below `searchBrief.levelFilter`, roles below about 70% fit, roles requiring a language the candidate lacks, and roles that explicitly cannot sponsor when sponsorship is needed.

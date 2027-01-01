@@ -100,8 +100,9 @@ with displayed status `APPLIED`, mapping each reply back to its role by permanen
 
 ## Important Notes
 - **Every lead must include a direct link to the role, preferably on the employer's own career
-  site** (not Glassdoor/LinkedIn). If only a job-board link exists, note that and try to find the
-  employer-site equivalent.
+  site** (not Glassdoor/LinkedIn). Harvested jobs.ch/jobup.ch rows may keep the job-board link, marked
+  `UNVERIFIED`. Any other web-found role is logged only after the employer's own posting confirms the
+  title, city and that it is open (see "Log Only Confirmed Openings" in `workflows/search_session.md`).
 - **Store the internal position ID when available** (job req ID, Workday/Greenhouse/Lever/Ashby/
   SmartRecruiters ID, `gh_jid`, or numeric ID in the URL). If none is visible, write `not exposed`.
 - Always check the current state of tracking files before making changes.

@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { LONDON_SCOPES } from "../public/shared.js";
 import { readJson, writeJsonAtomic } from "../lib/store.mjs";
 import { hiddenInput, parseJobList, parseJobPage } from "../lib/brassring.mjs";
+import { MICROSOFT_PAGE, detailUrl, parseSearch, searchUrl } from "../lib/microsoft.mjs";
 import {
   buildAliasMap,
   normalizeCompany as normalizeCompanyShared,
@@ -104,7 +105,8 @@ async function readJsonSafe(path, fallback) {
 const HOST_LIMITS = [
   { key: "workday", re: /(^|\.)myworkdayjobs\.com$/i, concurrency: 2, gapMs: 400 },
   { key: "google", re: /(^|\.)google\.com$/i, concurrency: 3, gapMs: 150 },
-  { key: "ubs", re: /^jobs\.ubs\.com$/i, concurrency: 3, gapMs: 150 }
+  { key: "ubs", re: /^jobs\.ubs\.com$/i, concurrency: 3, gapMs: 150 },
+  { key: "microsoft", re: /(^|\.)careers\.microsoft\.com$/i, concurrency: 3, gapMs: 150 }
 ];
 const DEFAULT_LIMIT = { concurrency: 8, gapMs: 0 };
 const MAX_RETRIES = 3;
@@ -1022,7 +1024,30 @@ async function fetchBrassring(source, filters) {
   return { jobs };
 }
 
+// Microsoft. Any failed page fails the source: a partial list must not look complete.
+const MICROSOFT_MAX_PAGES = 30;
+async function fetchMicrosoft(source, filters) {
+  const byId = new Map();
+  for (const location of source.locations ?? ["Switzerland"]) {
+    for (let page = 0; page < MICROSOFT_MAX_PAGES; page++) {
+      const { data, error } = await getJson(searchUrl(location, page * MICROSOFT_PAGE));
+      if (error) return { error };
+      const list = parseSearch(data);
+      if (!list) return { error: "the job list could not be read (the API may have changed)" };
+      for (const j of list.jobs) byId.set(j.postingId, j);
+      if (!list.jobs.length || (page + 1) * MICROSOFT_PAGE >= list.count) break;
+    }
+  }
+  const jobs = await Promise.all([...byId.values()].map(async (job) => {
+    if (!matches(job, filters)) return job;
+    const { data } = await getJson(detailUrl(job.postingId));
+    return { ...job, description: htmlToText(data?.data?.jobDescription ?? "") };
+  }));
+  return { jobs };
+}
+
 const providers = {
+  microsoft: (s, f) => fetchMicrosoft(s, f),
   brassring: (s, f) => fetchBrassring(s, f),
   amazonjobs: (s) => fetchAmazonJobs(s),
   greenhouse: (s) => fetchGreenhouse(s.slug),

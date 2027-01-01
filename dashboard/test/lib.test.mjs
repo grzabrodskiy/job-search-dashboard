@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { computeStatus, describeScope, normalizeScope, roleScore, scopeIsEmpty } from "../public/shared.js";
+import { computeStatus, describeScope, isUnconfirmed, normalizeScope, roleScore, scopeIsEmpty, shownPriority } from "../public/shared.js";
 import { londonTrack, regionOf, routeFor } from "../lib/employers.mjs";
 import { locationScopeText } from "../lib/scope.mjs";
 import { mergeDashboardEdits } from "../lib/edits.mjs";
 import { refuseReason } from "../lib/guard.mjs";
 import { readJson, withLock, writeJsonAtomic } from "../lib/store.mjs";
 import { parseJobList, parseJobPage } from "../lib/brassring.mjs";
+import { parseSearch } from "../lib/microsoft.mjs";
 import { generateMarkdown } from "../lib/report.mjs";
 
 test("regions: London, other UK, and Swiss look-alikes", () => {
@@ -131,4 +132,28 @@ test("Brassring: job list and job page are read into plain rows", () => {
   assert.match(page.html, /Build "things"<\/b> &amp; more/);
   assert.doesNotMatch(page.html, /About us/);
   assert.equal(parseJobPage("<html></html>"), null);
+});
+
+test("a role nobody confirmed is never shown as HIGH", () => {
+  for (const linkStatus of ["UNVERIFIED", "SEARCH", "STALE", undefined]) {
+    assert.ok(isUnconfirmed({ linkStatus }));
+    assert.equal(shownPriority({ priority: "HIGH", linkStatus }), "MEDIUM");
+  }
+  assert.equal(shownPriority({ priority: "HIGH", linkStatus: "VERIFIED" }), "HIGH");
+  assert.equal(shownPriority({ priority: "LOW", linkStatus: "UNVERIFIED" }), "LOW");
+  const role = { priority: "HIGH", status: "OPEN", createdDate: new Date().toISOString() };
+  assert.ok(roleScore({ ...role, linkStatus: "DIRECT" }) > roleScore({ ...role, linkStatus: "SEARCH" }));
+});
+
+test("Microsoft: the job list keeps each job's real city", () => {
+  const { count, jobs } = parseSearch({ data: { count: 3, positions: [
+    { id: 11, displayJobId: "200000001", name: "Principal Software Engineer", locations: ["Switzerland, Zürich, Zürich"], postedTs: 1797417302 },
+    { id: 12, displayJobId: "200000002", name: "Senior Software Engineer", locations: ["United States, Washington, Redmond"] },
+    { id: 13, displayJobId: "200000003", name: "Engineer", locations: ["United Kingdom, Multiple Locations, Multiple Locations", "United Kingdom, London, London"] }
+  ] } });
+  assert.equal(count, 3);
+  assert.deepEqual(jobs.map((j) => j.location), ["Zürich, Switzerland", "Redmond, United States", "United Kingdom; London, United Kingdom"]);
+  assert.deepEqual(jobs.map((j) => regionOf(j.location)), ["CH", "OTHER", "LONDON"]);
+  assert.deepEqual([jobs[0].internalId, jobs[0].link, jobs[0].postedAt], ["200000001", "https://apply.careers.microsoft.com/careers/job/11", "2026-12-16"]);
+  assert.equal(parseSearch({ error: "changed" }), null);
 });

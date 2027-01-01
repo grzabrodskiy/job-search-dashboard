@@ -11,7 +11,7 @@ Before searching:
 During the search:
 
 - Use current web data.
-- Prefer official employer career-site links.
+- Prefer official employer career-site links. Log a web-found role only after opening the employer's own posting and confirming title, city and that it is open (see "Log Only Confirmed Openings" in `workflows/search_session.md`).
 - Apply the language, sponsorship, seniority, and fit filters from `searchBrief` (no DevOps/infra/MLOps). Current-employer roles are in scope as standard external applications per `currentEmployerExclusion`.
 - Exclude postings whose ad is written entirely in German unless it explicitly says German is not required (e.g. "no German required", "Deutschkenntnisse nicht erforderlich") — the harvester tags these `german-only`.
 - Include approximate salary range and a critical fit verdict for every qualified role.

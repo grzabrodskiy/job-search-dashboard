@@ -1,7 +1,7 @@
 // Generates reports/search_results.md from the tracker. Used by the server after each save
 // and by scripts/regen-report.mjs.
 
-import { ACTIVE_STATUSES, LINK_STATUS_LABELS, STATUS_LABELS, computeStatus, roleScore } from "../public/shared.js";
+import { ACTIVE_STATUSES, LINK_STATUS_LABELS, STATUS_LABELS, computeStatus, roleScore, shownPriority } from "../public/shared.js";
 
 function escapeCell(value = "") {
   return String(value)
@@ -69,7 +69,7 @@ function roleMarkdownRow(role) {
     linkCell("Link", role.link),
     escapeCell(statusCell(role)),
     role.peerReviewed ? "Yes" : "No",
-    escapeCell(role.priority),
+    escapeCell(shownPriority(role)),
     escapeCell(LINK_STATUS_LABELS.get(role.linkStatus) ?? role.linkStatus),
     escapeCell(role.salaryRange),
     escapeCell(role.fitRiskSummary || role.nextAction),

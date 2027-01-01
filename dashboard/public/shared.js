@@ -1,5 +1,6 @@
-// Rules shared by the browser (public/app.js) and the server (server.mjs): how a role's displayed status is derived, how roles are ranked,
-// and which locations a run covers. Plain ES module, no dependencies.
+// Rules shared by the browser (public/app.js) and the server (server.mjs): how a role's
+// displayed status is derived, how roles are ranked, and which locations a run covers.
+// Plain ES module, no dependencies.
 
 export const ARCHIVE_AGE_DAYS = 30;
 export const ACTIVE_STATUSES = new Set(["NEW", "OPEN"]);
@@ -34,6 +35,11 @@ export function computeStatus(role, now = Date.now()) {
   return role.status === "NEW" ? "NEW" : "OPEN";
 }
 
+// Nobody has opened the employer's own posting for this role, so it may be closed or in
+// another city. It is labelled in every list and never shown as HIGH.
+export const isUnconfirmed = (role) => !["VERIFIED", "DIRECT"].includes(role.linkStatus);
+export const shownPriority = (role) => (role.priority === "HIGH" && isUnconfirmed(role) ? "MEDIUM" : role.priority);
+
 const PRIORITY_WEIGHT = { HIGH: 3, MEDIUM: 2, LOW: 1 };
 const TIER_WEIGHT = { A: 2, IO: 2, B: 1, C: -1 };
 
@@ -44,7 +50,7 @@ export function roleScore(role, meta = {}, now = Date.now()) {
   const place = meta.region === "CH" ? 2 + (TIER_WEIGHT[meta.tier] ?? 0)
     : meta.region === "LONDON" ? (meta.bridge ? 2 : 1)
     : 0;
-  return (PRIORITY_WEIGHT[role.priority] ?? 1) + (computeStatus(role, now) === "NEW" ? 1 : 0) + place;
+  return (PRIORITY_WEIGHT[shownPriority(role)] ?? 1) + (computeStatus(role, now) === "NEW" ? 1 : 0) + place;
 }
 
 // ---- Search scope of a run ----

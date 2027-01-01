@@ -17,7 +17,7 @@ in `config/candidate.json` (`searchBrief`) — read it first; everything below i
 
 - Use current web data. Job availability, links, and requirements become stale quickly.
 - Search official career sites first where practical; use job boards for discovery and then verify on employer sites.
-- Every recommended role needs a role link. Prefer a direct posting link. If only a search page is possible, mark `Link Status` as `Search`.
+- Every recommended role needs a role link. Link to the posting itself, never to a search page.
 - Verify the final apply destination before labeling a role `Direct` or recommending it. Public detail pages can remain live after the ATS/apply flow closes.
 - For Workday apply links, check the page source for `postingAvailable: true`; if it is `false`, mark the lead stale even if the employer detail page still renders.
 - For embedded job widgets (e.g. Workable), verify the current widget feed or direct job page, not only search snippets or third-party mirrors.
@@ -72,19 +72,22 @@ Rules are configured in `ats_sources.json` → `hardExcludes`. Do not log exclud
 
 ## ATS Harvest First
 
-`tracking/ats_candidates.json` is a pre-fetched list of **live** postings pulled straight from employer ATS JSON APIs (Greenhouse/Lever/Ashby/SmartRecruiters/Workday/Brassring) plus Google Careers by `dashboard/scripts/fetch_ats.mjs`. It is multi-employer — every employer in `dashboard/scripts/ats_sources.json` is harvested each run. These APIs are **not bot-blocked** the way rendered career pages are (`WebFetch` regularly gets HTTP 403 on Google/Lever/Ashby/SmartRecruiters/Workday pages, which is the main reason past runs "found nothing"). Always start discovery here:
+`tracking/ats_candidates.json` is a pre-fetched list of **live** postings pulled straight from employer ATS JSON APIs (Greenhouse/Lever/Ashby/SmartRecruiters/Workday/Brassring) plus Google and Microsoft Careers by `dashboard/scripts/fetch_ats.mjs`. It is multi-employer — every employer in `dashboard/scripts/ats_sources.json` is harvested each run. These APIs are **not bot-blocked** the way rendered career pages are (`WebFetch` regularly gets HTTP 403 on Google/Lever/Ashby/SmartRecruiters/Workday pages, which is the main reason past runs "found nothing"). Always start discovery here:
 
 1. If it is missing or `meta.fetchedAt` is older than today, run `node dashboard/scripts/fetch_ats.mjs` to refresh it (the dashboard pipeline does this automatically as step 0).
 2. Curate the candidates: apply the rubric below, dedupe against `roles[]`, log the genuine fits.
 3. When you find a real role on a page that 403s, **add the employer's ATS slug to `dashboard/scripts/ats_sources.json` and re-run the harvester** rather than abandoning the role.
 
-## Two-Tier Logging — do not discard a real find over a verification gap
+## Log Only Confirmed Openings (family decision 2027-01-01)
 
-The bar to **log** a candidate (`status NEW`) is lower than the bar to **recommend** it:
+A run once logged jobs from web-search summaries: three were closed or not listed, and one was in another country. So:
 
-- A genuine fit whose apply page is bot-blocked/unfetchable is still logged as `NEW` with `linkStatus UNVERIFIED` and a `statusNote` explaining the gap. Surfacing an unverified real fit beats showing the family nothing.
-- Only roles whose direct employer/ATS page was actually confirmed live get `linkStatus VERIFIED`/`DIRECT`.
-- Reserve **OMIT** for genuine non-fits, not for verification gaps.
+- **Harvest rows** are live postings. Log the genuine fits. Aggregator rows (jobs.ch/jobup.ch) are logged as `UNVERIFIED` with the job-board link.
+- **Anything found another way** (web search, job board, memory) goes into `roles[]` only if, in this run, you opened the employer's own posting for that exact job and saw all three: the **title**, a **city in scope**, and that it is **still open**. Link to that posting and use `VERIFIED` or `DIRECT`.
+- A search-result summary, a job-board copy or a careers search page is not evidence. A 404, or a redirect to a home or search page, means closed.
+- **Blocked or not found:** do not log it. Add a line to the run summary's `issues`: "Check by hand: company, title, link".
+- If we harvest the employer and the job is not in the harvest, treat it as closed or in another city. Also check `roles[]` for the same job under a slightly different title, including ones already applied to.
+- **HIGH requires `VERIFIED` or `DIRECT`.** The dashboard labels every other active role "unverified" and shows it as MEDIUM at most.
 
 ## Re-verification Is a Rotating Slice — not all roles every run
 
@@ -102,7 +105,7 @@ Do **not** re-verify every active role on every run; that crowds out discovery. 
 Anything found on an aggregator is a **candidate, not a confirmed lead**. Step 2 is to verify directly **before** recommending the candidate apply:
 - Recruiter-posted role → confirm **with the recruiter**: real role, end employer, exact location, seniority, sponsorship, still open.
 - Other aggregator role → confirm on the **employer career site / ATS apply flow**.
-- Mark aggregator-only finds `Unverified` until step 2 is complete; never label them `Direct`.
+- Harvested aggregator rows stay `Unverified` until step 2 is complete. Aggregator finds from a web search are not logged until then (see "Log Only Confirmed Openings").
 
 ## Dedup Before Logging (mandatory)
 
