@@ -974,7 +974,9 @@ async function runClaudeCapture(prompt, timeoutMs = 180000) {
     child.on("close", (code) => {
       clearTimeout(timer);
       if (code === 0 && out.trim()) resolveText(out.trim());
-      else reject(new Error(err.trim() || `claude exited ${code}`));
+      // The CLI prints the real failure (usage limit, bad model, signed out) to stdout;
+      // stderr can hold only unrelated settings warnings, so it is the fallback.
+      else reject(new Error(out.trim() || err.trim() || `claude exited ${code}`));
     });
   });
 }
