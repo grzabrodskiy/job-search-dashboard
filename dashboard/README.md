@@ -15,7 +15,7 @@ http://localhost:3000
 ## Data model
 
 - `tracking/search_results.json` — the SINGLE source of truth. One `roles[]` array; each role has a permanent `id` (`R-####`, from `meta.nextId`). Job facts, peer review, priority, salary, link status, suitability notes, and the base `status` are agent-owned. The family edits the **Applied** checkbox (`userApplied`), the **Not for us** checkbox (`userRejected`), the **comment** (`comments`) and, on applications, the stage and channel. Only the fields that changed are sent, so an open tab cannot undo an agent's work. All edits **auto-save** (no Save button). Every pipeline run automatically re-verifies all open roles (still live? still a fit?) and acts on each role's comment.
-- `tracking/dashboard_requests.json` — action requests created by **Search for jobs** and the daily schedule, plus older rows.
+- `tracking/dashboard_requests.json` — action requests created by **Search for jobs**, plus older rows.
 - `reports/search_results.md` — generated from the JSON (Best Jobs / Applications / All Roles / Gmail). Never hand-edited.
 
 `tracking/leads.md` and `tracking/applications.md` are retired — everything lives in `roles[]`. An "application" is simply a role whose displayed status is `APPLIED`.
@@ -32,7 +32,7 @@ The dashboard saves each edit as you make it and regenerates the markdown report
 - **Jobs** — every role, with search, location, status and sort. Low-priority roles are left out of the open list; the line above the list says how many and shows them.
 - **Applications** — what was sent and how far it got, with comparison tables by location, employer tier, channel and month.
 - **People** — contacts who can refer or introduce, and employers behind good open roles where there is no contact yet.
-- **Runs** — the latest search, automatic searches, history, and a check of recent run logs that also catches crashes.
+- **Runs** — the latest search, history, and a check of recent run logs that also catches crashes.
 
 Click a role to see its details, comment on it, or write a cover letter.
 

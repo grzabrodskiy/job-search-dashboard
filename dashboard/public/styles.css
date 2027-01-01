@@ -208,7 +208,6 @@ details.more > summary { cursor: pointer; color: var(--accent); font-size: 13px;
 /* ---- Runs ---- */
 .req { padding: 9px 0; border-top: 1px solid var(--border); }
 .clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.weekly-preview { white-space: pre-wrap; background: var(--bg-soft); border-radius: var(--radius-sm); padding: 12px 14px; font-size: 12.5px; max-height: 480px; overflow: auto; }
 
 /* ---- dialogs and forms ---- */
 .modal { width: min(820px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; overflow-y: auto; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); }

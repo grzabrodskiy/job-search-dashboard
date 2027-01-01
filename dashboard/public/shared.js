@@ -1,5 +1,4 @@
-// Rules shared by the browser (public/app.js), the server (server.mjs) and the weekly
-// email (lib/weekly.mjs): how a role's displayed status is derived, how roles are ranked,
+// Rules shared by the browser (public/app.js) and the server (server.mjs): how a role's displayed status is derived, how roles are ranked,
 // and which locations a run covers. Plain ES module, no dependencies.
 
 export const ARCHIVE_AGE_DAYS = 30;

@@ -14,7 +14,6 @@ let searchedCompanies = null;
 let roleMeta = {};
 let harvestMeta = null;
 let contacts = [];
-let automation = null;
 
 const TABS = ["focus", "jobs", "applications", "network", "runs"];
 // ?tab=jobs etc. opens a view directly (bookmarkable). Older names still work.
@@ -431,23 +430,6 @@ function companiesSearched(run) {
   return fold("companies", `Companies searched (${total})`, groups.map((g) => `<p class="small"><b>${escapeHtml(g.category)}:</b> ${escapeHtml(g.companies.join(", "))}</p>`).join(""));
 }
 
-function automationPanel() {
-  const a = automation;
-  if (!a) return "";
-  const st = a.state || {};
-  const day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][a.weeklyDay ?? 5];
-  const fmt = (iso) => (iso ? new Date(iso).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "never");
-  const lines = a.enabled
-    ? [`Daily search at ${escapeHtml(a.dailyTime)} with ${escapeHtml(agentName(a.dailyAgent))}. Last started ${escapeHtml(fmt(st.dailyLastAt))}.`,
-       a.weeklyEmailTo
-         ? `Weekly email on ${day}s at ${escapeHtml(a.weeklyTime)}. Last ${escapeHtml(fmt(st.weeklyLastAt))}${st.weeklyStatus ? ` (${escapeHtml(st.weeklyStatus.toLowerCase())})` : ""}.`
-         : `<span class="warn-text">No weekly email is sent: set <code>weeklyEmailTo</code> in <code>tracking/automation.json</code>.</span>`,
-       st.weeklyStatus === "FAILED" ? `<span class="warn-text">The last email failed: ${escapeHtml(st.weeklyError || "")}</span>` : ""]
-    : ["Automatic searches are off. The README explains how to turn them on."];
-  return section("Automatic searches", `${lines.filter(Boolean).map((l) => `<p class="small">${l}</p>`).join("")}
-    <button class="tiny" data-weekly-preview>Preview weekly email</button><pre class="weekly-preview" id="weeklyPreview" hidden></pre>`);
-}
-
 function renderRuns() {
   // Several runs can share a date, so ties go to the later array position. Must match
   // latestRunSummary() in lib/report.mjs.
@@ -471,7 +453,6 @@ function renderRuns() {
   const mail = (data.gmailUpdates ?? []).slice(-6).reverse();
   content.innerHTML = [
     section(`Latest search${latest?.date ? `, ${latest.date}` : ""}${latest?.agent ? `, ${latest.agent}` : ""}`, latestHtml),
-    automationPanel(),
     section("History", [
       fold("history", `All searches (${allRuns().length})`, allRuns().slice(0, 40).map(runHistoryRow).join("") || nothing("None yet.")),
       mail.length ? fold("mail", "Recent email updates", mail.map((g) => `<div class="req"><div><b>${escapeHtml(g.date || "")}</b> ${escapeHtml(g.company || "")}: ${escapeHtml(g.result || "")}</div><div class="small">${escapeHtml([g.roleOrId, g.trackerUpdate].filter(Boolean).join(", "))}</div></div>`).join("")) : "",
@@ -808,7 +789,6 @@ async function load() {
   roleMeta = bundle.roleMeta || {};
   harvestMeta = bundle.harvest || null;
   contacts = bundle.contacts || [];
-  automation = bundle.automation || null;
   applyCandidate(bundle.candidate);
   render();
 }
@@ -963,17 +943,6 @@ content.addEventListener("click", async (e) => {
   const write = e.target.closest("[data-write]");
   if (write) { openWriter(write.dataset.id, write.dataset.write); return; }
   if (e.target.closest("[data-toggle-low]")) { showLowPriority = !showLowPriority; render(); return; }
-  if (e.target.closest("[data-weekly-preview]")) {
-    const box = $("#weeklyPreview");
-    box.hidden = false;
-    box.textContent = "Building…";
-    try {
-      const r = await (await fetch("/api/automation/weekly-preview", { method: "POST" })).json();
-      if (!r.ok) throw new Error(r.error);
-      box.textContent = `Subject: ${r.subject}\n\n${r.text}`;
-    } catch (error) { box.textContent = `Could not build the preview: ${error.message}`; }
-    return;
-  }
   handleNetworkClick(e);
 });
 ["#textFilter", "#regionFilter", "#statusFilter", "#sortControl"].forEach((s) => $(s).addEventListener("input", render));

@@ -4,7 +4,6 @@ import { readFile, writeFile, mkdir, stat } from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildWeeklySummary } from "./lib/weekly.mjs";
 import {
   buildAliasMap,
   normalizeCompany,
@@ -32,7 +31,6 @@ const candidateConfigPath = resolve(root, "config/candidate.json");
 const candidateExamplePath = resolve(root, "config/candidate.example.json");
 const atsCandidatesPath = resolve(root, "tracking/ats_candidates.json");
 const contactsPath = resolve(root, "tracking/contacts.json");
-const automationPath = resolve(root, "tracking/automation.json");
 const port = Number(process.env.PORT || 3000);
 // Backstop for a hung agent run. Real runs take 8-20 minutes; override with
 // AGENT_TIMEOUT_MIN if a deliberate long run needs more room.
@@ -309,14 +307,14 @@ async function loadBundle() {
   const searchedCompanies = await searchedCompaniesByCategory();
   const { roleMeta, harvest } = await buildRoleMeta(data.roles);
   const contacts = (await loadContacts()).contacts ?? [];
-  return { version, data, requests, candidate, searchedCompanies, roleMeta, harvest, contacts, automation: await loadAutomation() };
+  return { version, data, requests, candidate, searchedCompanies, roleMeta, harvest, contacts };
 }
 
 // Change token for the browser's poll: the modification times of every file behind the
 // page. A timestamp inside the JSON is not enough, because agents rewrite the files with
 // their own tools and nothing makes them update it.
 async function dataVersion() {
-  const files = [dataPath, requestsPath, contactsPath, atsCandidatesPath, automationPath];
+  const files = [dataPath, requestsPath, contactsPath, atsCandidatesPath];
   return (await Promise.all(files.map((f) => stat(f).then((s) => s.mtimeMs, () => 0)))).join("-");
 }
 
@@ -1129,16 +1127,6 @@ const server = createServer(async (req, res) => {
       await serveRequestLog(req, res);
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/automation/weekly-preview") {
-      const email = await buildWeeklyEmail();
-      sendJson(res, 200, { ok: true, ...email });
-      return;
-    }
-    if (req.method === "POST" && url.pathname === "/api/automation/weekly-send") {
-      try { sendJson(res, 200, { ok: true, ...(await runWeekly({ force: true })) }); }
-      catch (error) { sendJson(res, 500, { ok: false, error: error.message }); }
-      return;
-    }
     if (req.method === "POST" && url.pathname === "/api/contacts") {
       const payload = await readBody(req);
       try {
@@ -1289,14 +1277,19 @@ const server = createServer(async (req, res) => {
   }
 });
 
-// One solo pipeline run (harvest, then one agent). Shared by the Run buttons and the
-// automatic daily schedule. Resolves once the run has STARTED; the run continues.
-async function startSoloRun({ agent, notes = "", scope, phases, automatic = false }) {
+async function runInProgress(agent = "") {
+  const reqs = await readJson(requestsPath, { requests: [] });
+  return (reqs.requests ?? []).some((r) => r.status === "RUNNING" && (!agent || r.assignedTo === agent));
+}
+
+// One solo pipeline run (harvest, then one agent), started from the dashboard.
+// Resolves once the run has STARTED; the run continues.
+async function startSoloRun({ agent, notes = "", scope, phases }) {
   const type = agent === "claude" ? "CLAUDE_FULL_RUN" : "CODEX_FULL_RUN";
   const request = await addRequest({
     type,
     assignedTo: agent,
-    title: automatic ? `Automatic daily run (${agent})` : `Run ${agent} (solo full run)`,
+    title: `Run ${agent} (solo full run)`,
     notes,
     ...normalizeScope(scope),
     phases
@@ -1306,7 +1299,6 @@ async function startSoloRun({ agent, notes = "", scope, phases, automatic = fals
   const running = await updateRequest(request.id, {
     status: "RUNNING",
     assignedTo: agent,
-    automatic,
     startedAt: new Date().toISOString(),
     currentStep: "harvest",
     searchedCompanies: await searchedCompaniesByCategory(request.london)
@@ -1318,154 +1310,6 @@ async function startSoloRun({ agent, notes = "", scope, phases, automatic = fals
     await updateRequest(request.id, { status: "FAILED", finishedAt: new Date().toISOString(), error: error.message });
   });
   return running ?? request;
-}
-
-// ---- Automation: daily run + weekly email (tracking/automation.json) ----
-// The server checks once a minute. Because it checks "has today's run happened yet?"
-// rather than waiting for an exact time, a Mac that was asleep at 07:00 catches up as
-// soon as it wakes. State lives in the same file so a restart never double-runs.
-const weeklyDir = resolve(root, "reports/weekly");
-const AUTOMATION_DEFAULTS = {
-  enabled: false,
-  dailyTime: "07:00",
-  dailyAgent: "codex",
-  dailyLondon: "bridge",   // "off" | "bridge" (Swiss-linked employers) | "all"
-  weeklyDay: 5,            // Friday (0 = Sunday)
-  weeklyTime: "09:00",     // after the daily run has had time to finish
-  weeklyAgent: "claude",   // sends the email through its Gmail connector
-  weeklyEmailTo: "",
-  dashboardUrl: `http://127.0.0.1:${port}/`,
-  state: {}
-};
-let automationBusy = false;
-
-async function loadAutomation() {
-  const cfg = await readJson(automationPath, {});
-  return { ...AUTOMATION_DEFAULTS, ...cfg, state: { ...(cfg.state ?? {}) } };
-}
-const saveAutomationState = (patch) => withLock(automationPath, async () => {
-  const cfg = await readJson(automationPath, { ...AUTOMATION_DEFAULTS });
-  cfg.state = { ...(cfg.state ?? {}), ...patch };
-  await writeJsonAtomic(automationPath, cfg);
-});
-const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-const minutesOf = (hhmm) => { const [h, m] = String(hhmm || "0:0").split(":").map(Number); return (h || 0) * 60 + (m || 0); };
-// The most recent scheduled moment at or before `now`: today at hh:mm for the daily
-// run, or the last <weekday> at hh:mm for the weekly email. A job is due when it has
-// not run since that moment, which also makes a sleeping Mac catch up when it wakes.
-function lastOccurrence(now, hhmm, weekday = null) {
-  const t = new Date(now);
-  t.setHours(Math.floor(minutesOf(hhmm) / 60), minutesOf(hhmm) % 60, 0, 0);
-  if (weekday === null) { if (t > now) t.setDate(t.getDate() - 1); return t; }
-  t.setDate(t.getDate() - ((t.getDay() - weekday + 7) % 7));
-  if (t > now) t.setDate(t.getDate() - 7);
-  return t;
-}
-const ranSince = (iso, moment) => Boolean(iso) && new Date(iso) >= moment;
-
-async function runInProgress(agent = "") {
-  const reqs = await readJson(requestsPath, { requests: [] });
-  return (reqs.requests ?? []).some((r) => r.status === "RUNNING" && (!agent || r.assignedTo === agent));
-}
-
-async function buildWeeklyEmail() {
-  const data = await readJson(dataPath, { roles: [] });
-  const { roleMeta, harvest } = await buildRoleMeta(data.roles);
-  const reqs = await readJson(requestsPath, { requests: [] });
-  const candidate = await loadCandidate();
-  const cfg = await loadAutomation();
-  return buildWeeklySummary({
-    roles: data.roles ?? [],
-    roleMeta,
-    contacts: (await loadContacts()).contacts ?? [],
-    requests: reqs.requests ?? [],
-    harvest,
-    displayName: candidate.displayName || "",
-    dashboardUrl: cfg.dashboardUrl
-  });
-}
-
-// Claude delivers the pre-written email through its Gmail connector. It is told to
-// send the text verbatim, and only the send tool is allowed.
-async function sendWeeklyEmail({ to, subject, text }) {
-  const prompt = [
-    "Send exactly one email with the Gmail send-message tool, then reply with the single word SENT (or ERROR: <reason> if it fails).",
-    "Do not change, summarise or add to the subject or body. Send it as plain text.",
-    `To: ${to}`,
-    `Subject: ${subject}`,
-    "Body (between the markers, exclusive):",
-    "<<<BODY",
-    text,
-    "BODY>>>"
-  ].join("\n");
-  const cfg = await loadAgentConfig();
-  return new Promise((resolveOut, reject) => {
-    const child = spawn(claudeCli, ["-p", "--model", cfg.claude.model, "--allowedTools", "mcp__claude_ai_Gmail__send_message", prompt], {
-      cwd: root, env: { ...process.env, FORCE_COLOR: "0" }, stdio: ["ignore", "pipe", "pipe"]
-    });
-    let out = "", err = "";
-    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("weekly email timed out")); }, 300000);
-    child.stdout.on("data", (d) => { out += d; });
-    child.stderr.on("data", (d) => { err += d; });
-    child.on("error", (e) => { clearTimeout(timer); reject(e); });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code === 0 && /\bSENT\b/.test(out) && !/ERROR/.test(out)) resolveOut(out.trim());
-      else reject(new Error((out.trim() || err.trim() || `claude exited ${code}`).slice(0, 400)));
-    });
-  });
-}
-
-async function runWeekly({ force = false } = {}) {
-  const cfg = await loadAutomation();
-  const email = await buildWeeklyEmail();
-  await mkdir(weeklyDir, { recursive: true });
-  const file = join(weeklyDir, `weekly_${localDate()}.md`);
-  await writeFile(file, `# ${email.subject}\n\n${email.text}\n`, "utf8");
-  const base = { weeklyLastAt: new Date().toISOString(), weeklySubject: email.subject, weeklyFile: file };
-  if (!cfg.weeklyEmailTo) {
-    await saveAutomationState({ ...base, weeklyStatus: "SAVED", weeklyError: "No weeklyEmailTo set in tracking/automation.json; summary saved only." });
-    return { ok: false, saved: file };
-  }
-  try {
-    await sendWeeklyEmail({ to: cfg.weeklyEmailTo, subject: email.subject, text: email.text });
-    await saveAutomationState({ ...base, weeklyStatus: "SENT", weeklyError: "" });
-    return { ok: true, saved: file };
-  } catch (error) {
-    await saveAutomationState({ ...base, weeklyStatus: "FAILED", weeklyError: error.message });
-    if (force) throw error;
-    return { ok: false, error: error.message };
-  }
-}
-
-async function automationTick() {
-  if (automationBusy) return;
-  automationBusy = true;
-  try {
-    const cfg = await loadAutomation();
-    if (!cfg.enabled) return;
-    const now = new Date();
-    const dailyDue = !ranSince(cfg.state.dailyLastAt, lastOccurrence(now, cfg.dailyTime));
-    // Skip a daily slot that is more than 12 hours stale (e.g. the Mac was off all day)
-    // rather than starting a long run late in the evening; tomorrow's slot still runs.
-    const dailyFresh = now - lastOccurrence(now, cfg.dailyTime) < 12 * 3600000;
-    if (dailyDue && dailyFresh && !(await runInProgress())) {
-      await saveAutomationState({ dailyLastDate: localDate(now), dailyLastAt: now.toISOString() });
-      const run = await startSoloRun({ agent: cfg.dailyAgent === "claude" ? "claude" : "codex", scope: { london: cfg.dailyLondon }, automatic: true });
-      await saveAutomationState({ dailyLastRequest: run.id });
-      console.log(`[automation] started daily run ${run.id}`);
-      return;
-    }
-    const isWeeklyDue = !ranSince(cfg.state.weeklyLastAt, lastOccurrence(now, cfg.weeklyTime, Number(cfg.weeklyDay)));
-    if (isWeeklyDue && !(await runInProgress())) {
-      const r = await runWeekly();
-      console.log(`[automation] weekly summary ${r.ok ? "sent" : "not sent"}: ${r.error || r.saved}`);
-    }
-  } catch (error) {
-    console.error("[automation]", error.message);
-  } finally {
-    automationBusy = false;
-  }
 }
 
 // A request is only RUNNING while THIS process is supervising its child. If the
@@ -1494,6 +1338,4 @@ server.listen(port, "127.0.0.1", async () => {
   } catch (error) {
     console.error("Could not reconcile interrupted runs:", error.message);
   }
-  setInterval(automationTick, 60_000);
-  setTimeout(automationTick, 15_000);
 });

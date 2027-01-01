@@ -11,7 +11,6 @@ import { refuseReason } from "../lib/guard.mjs";
 import { readJson, withLock, writeJsonAtomic } from "../lib/store.mjs";
 import { parseJobList, parseJobPage } from "../lib/brassring.mjs";
 import { generateMarkdown } from "../lib/report.mjs";
-import { buildWeeklySummary } from "../lib/weekly.mjs";
 
 test("regions: London, other UK, and Swiss look-alikes", () => {
   const cases = {
@@ -108,7 +107,6 @@ test("status, ranking and the generated texts agree", () => {
   const best = md.slice(md.indexOf("## Best Jobs"), md.indexOf("## Applications"));
   assert.ok(best.indexOf("LondonCo") < best.indexOf("SwissCo"));
   assert.doesNotMatch(best, /OldCo/);
-  assert.match(buildWeeklySummary({ roles, roleMeta }).text, /LondonCo/);
 });
 
 test("Brassring: job list and job page are read into plain rows", () => {
